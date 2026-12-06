@@ -12,7 +12,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
 | `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working, tested against the simulated terminal |
-| `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
+| `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
 | `sip` | SIP user agent and RTP towards Asterisk | Not started |
 
@@ -47,6 +47,11 @@ its procedures from ETSI ETS 300 143 (the European text of H.242) and H.230
   keeps sending its channel number, Table A.5).
 - The Vision 600's capability set in `h242::sim::vision600_caps`, a guess.
 - The T1 restart limit and the window for answering a far-end exchange.
+
+The H.261 code has been checked against H.261 (03/93) clause 5.4 and RFC
+4587, including the BCH test vector in 5.4.3. One known departure: GOBs
+too large for one RTP packet are split at byte boundaries, while RFC 4587
+3.2 requires macroblock boundaries. Fixing that needs a macroblock parser.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
