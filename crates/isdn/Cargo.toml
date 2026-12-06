@@ -1,0 +1,19 @@
+[package]
+name = "isdn"
+version = "0.1.0"
+description = "ISDN port abstraction, mISDN NT-mode backend, mock backend and network-side DSS1 (Q.931) call control"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# libc (through tokio and mio) needs 1.85.
+rust-version = "1.85"
+
+[dependencies]
+tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+tokio = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
