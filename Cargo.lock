@@ -94,6 +94,13 @@ name = "h221"
 version = "0.1.0"
 
 [[package]]
+name = "h242"
+version = "0.1.0"
+dependencies = [
+ "h221",
+]
+
+[[package]]
 name = "h261"
 version = "0.1.0"
 
