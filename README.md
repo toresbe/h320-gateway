@@ -11,7 +11,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | Crate | What it does | State |
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
-| `h242` | Capability exchange and mode control | Not started |
+| `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working, tested against the simulated terminal |
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test tool | Working, tested against Asterisk 22 in the Docker rig (`rig/`) |
@@ -36,6 +36,18 @@ Details that could not yet be checked against the full tables are marked
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
 
+The H.242 code has been checked against ITU-T H.221 (03/2009) Annex A,
+H.242 (03/2009) and H.230 (05/2019). Its remaining `SPEC-CHECK` items and
+gaps:
+
+- The Vision 600's capability set in `h242::sim::vision600_caps` is a guess.
+- After T3 runs out on the initial channel, H.242 §10.1.1 asks for mode 0
+  forcing before reinitialising; the crate only redoes the capability
+  exchange.
+- Not implemented: unframed mode 0U, sending mode 0 forcing, data
+  channels, encryption, H.263/H.264 capability messages and the H.230 MBE
+  video messages (fast update of single GOBs or macroblocks).
+
 The H.261 code has been checked against H.261 (03/93) clause 5.4 and RFC
 4587, including the BCH test vector in 5.4.3. One known departure: GOBs
 too large for one RTP packet are split at byte boundaries, while RFC 4587
@@ -45,6 +57,13 @@ The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
 
 ## Development
+
+To watch a simulated Vision 600 call the gateway, go from 1B to 2B and
+turn video on:
+
+```sh
+cargo run -p h242 --example trace
+```
 
 ```sh
 cargo test --all

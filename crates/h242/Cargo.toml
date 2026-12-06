@@ -1,0 +1,11 @@
+[package]
+name = "h242"
+version = "0.1.0"
+description = "ITU-T H.242 capability exchange and mode control for H.320, with a simulated terminal"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+h221 = { path = "../h221" }
