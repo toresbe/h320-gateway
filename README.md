@@ -13,7 +13,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
 | `h242` | Capability exchange and mode control | Not started |
 | `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
-| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
+| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend, network-side DSS1 (Q.931) call control with 2B session association, Tokio driver | Working against the mock; mISDN backend untested on hardware |
 | `sip` | SIP user agent and RTP towards Asterisk | Not started |
 
 Everything above the ISDN backend is pure Rust with no hardware
@@ -35,6 +35,20 @@ Details that could not yet be checked against the full tables are marked
 - Whether N5 = 1 means multiframe numbering is active.
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
+
+The `isdn` crate's open points, also marked `SPEC-CHECK`:
+
+- Whether mISDN's transparent B-channel octets need bit reversal
+  (`MisdnConfig::reverse_b_bits`, default on).
+- Broadcast SETUP through layer-2 channel 0 (the TEI manager) with
+  `DL_UNITDATA_REQ`.
+- DSS1 timer values (EN 300 403 table 9-1) and HLC code points.
+- Whether the Vision dials its second 64K channel to the same number,
+  which is what 2B association keys on.
+
+`cargo run -p isdn --example misdn_probe -- <device>` is the bring-up
+tool: it logs every link and call event, answers incoming calls and
+prints the first octets and rate of each B-channel.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
