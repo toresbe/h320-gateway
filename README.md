@@ -11,7 +11,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | Crate | What it does | State |
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
-| `h242` | Capability exchange and mode control | Not started |
+| `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working, tested against the simulated terminal |
 | `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
 | `sip` | SIP user agent and RTP towards Asterisk | Not started |
@@ -36,10 +36,29 @@ Details that could not yet be checked against the full tables are marked
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
 
+The H.242 code follows ETSI ETS 300 143 (the European text of H.242),
+ETS 300 144 §10 for code values and H.230 (1990) for control and
+indication. Its `SPEC-CHECK` items:
+
+- The BAS values in `h242::codes`, read from text extractions of the tables.
+- The C&I escape: (111)[17] per H.230, though one table extraction says [19].
+- The length byte after start-MBE and NS-cap/NS-comm, and MBE contents.
+- That each picture format code (QCIF, CIF) is followed by its MPI code.
+- Which capabilities imply others (G.722 and G.728 caps imply G.711).
+- The Vision 600's capability set in `h242::sim::vision600_caps`, a guess.
+- The T1 restart limit and the window for answering a far-end exchange.
+
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
 
 ## Development
+
+To watch a simulated Vision 600 call the gateway, go from 1B to 2B and
+turn video on:
+
+```sh
+cargo run -p h242 --example trace
+```
 
 ```sh
 cargo test --all
