@@ -14,7 +14,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 codec and 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 and G.722 bit-exact on their ITU test vectors |
 | `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working, tested against the simulated terminal |
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
-| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
+| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend, network-side DSS1 (Q.931) call control with 2B session association, Tokio driver | Working against the mock; mISDN backend untested on hardware |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test tool | Working, tested against Asterisk 22 in the Docker rig (`rig/`) |
 
 Everything above the ISDN backend is pure Rust with no hardware
@@ -53,6 +53,22 @@ The H.261 code has been checked against H.261 (03/93) clause 5.4 and RFC
 4587, including the BCH test vector in 5.4.3. One known departure: GOBs
 too large for one RTP packet are split at byte boundaries, while RFC 4587
 3.2 requires macroblock boundaries. Fixing that needs a macroblock parser.
+
+The `isdn` crate's open points, also marked `SPEC-CHECK`:
+
+- Whether mISDN's transparent B-channel octets need bit reversal
+  (`MisdnConfig::reverse_b_bits`, default on).
+- Broadcast SETUP through layer-2 channel 0 (the TEI manager) with
+  `DL_UNITDATA_REQ`.
+- (The DSS1 call control has been checked against Q.931 (05/1998),
+  EN 300 403-1 V1.3.2 and Q.850; those are no longer open.)
+- Whether the Vision sends HLC octet 4a ("initial" or "subsequent
+  channel of H.221"), and otherwise whether it dials its second 64K
+  channel to the same number. 2B association uses whichever it gets.
+
+`cargo run -p isdn --example misdn_probe -- <device>` is the bring-up
+tool: it logs every link and call event, answers incoming calls and
+prints the first octets and rate of each B-channel.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.

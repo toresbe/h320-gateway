@@ -105,6 +105,14 @@ name = "h261"
 version = "0.1.0"
 
 [[package]]
+name = "isdn"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
