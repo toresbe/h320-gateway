@@ -2,8 +2,9 @@ use std::time::Duration;
 
 /// Network-side layer 3 timers (Q.931 table 9-1, EN 300 403).
 ///
-/// SPEC-CHECK: the defaults are the Q.931 values; check them against
-/// EN 300 403 table 9-1 for DSS1.
+/// Defaults follow Q.931 table 9-1 as modified by EN 300 403-1 V1.3.2:
+/// T309 is 6 to 12 s and T310 30 to 40 s in DSS1. SPEC-CHECK: the
+/// unmodified values come from Q.931 from memory, not the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timers {
     /// ALERTING received, waiting for CONNECT. Q.931 minimum 3 minutes.
@@ -18,7 +19,8 @@ pub struct Timers {
     pub t305: Duration,
     /// RELEASE sent, waiting for RELEASE COMPLETE. Sent twice.
     pub t308: Duration,
-    /// Data link lost during an active call.
+    /// Data link lost during an active call. DSS1: (N200 + 1) x T200 +
+    /// 2 s, which is 6 s with layer 2 defaults.
     pub t309: Duration,
     /// CALL PROCEEDING received, waiting for ALERTING or CONNECT.
     pub t310: Duration,
@@ -32,7 +34,7 @@ impl Default for Timers {
             t303: Duration::from_secs(4),
             t305: Duration::from_secs(30),
             t308: Duration::from_secs(4),
-            t309: Duration::from_secs(90),
+            t309: Duration::from_secs(6),
             t310: Duration::from_secs(35),
         }
     }

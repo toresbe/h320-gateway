@@ -20,13 +20,20 @@
 //!
 //! An H.320 terminal makes a 128K call as two 64K calls: the first call is
 //! set up, H.242 runs on it, and then a second call joins it (H.221
-//! multi-connection). Every call belongs to a [`SessionId`]. An incoming
-//! call joins an existing session when its called number and bearer match
-//! a session that still has a live call and only one channel; outgoing
-//! additional calls are placed with [`Network::setup_additional`].
-//! SPEC-CHECK: the Vision 600 may dial the second call to a different
-//! number (some terminals use a second MSN); if so, extend
-//! [`Config::associate`].
+//! multi-connection). Every call belongs to a [`SessionId`].
+//!
+//! An incoming call joins a session that still has exactly one live call
+//! and the same bearer when either
+//!
+//! - its High layer compatibility octet 4a says "capability set of a
+//!   subsequent channel of H.221" (EN 300 403-1 table 4-15), whatever
+//!   number it dialled; or
+//! - it carries no such octet and dialled the same number.
+//!
+//! An octet 4a saying "initial channel" always starts a new session.
+//! Outgoing additional calls are placed with [`Network::setup_additional`].
+//! SPEC-CHECK: whether the Vision 600 sends octet 4a, and what it dials
+//! for the second channel.
 
 mod timers;
 
@@ -39,8 +46,8 @@ use std::time::Instant;
 use crate::port::{BChannelId, Ces, L2Dest};
 use crate::q931::ie::{self, id as ie_id};
 use crate::q931::{
-    cause_value as cv, BearerCapability, CallRef, Cause, ChannelId, ChannelSelection, Ie, Message,
-    MessageType as MT, PartyNumber,
+    cause_value as cv, BearerCapability, CallRef, Cause, ChannelId, ChannelSelection, Hlc, Ie,
+    Message, MessageType as MT, PartyNumber,
 };
 
 /// Identifies one call (one B-channel) for the life of the call.
@@ -180,8 +187,8 @@ pub enum Event {
         called: String,
         calling: Option<PartyNumber>,
         bearer: BearerCapability,
-        /// High layer characteristics identification, if sent.
-        hlc: Option<u8>,
+        /// High layer compatibility, if sent.
+        hlc: Option<Hlc>,
         bchannel: BChannelId,
     },
     /// The terminal acknowledged an outgoing SETUP.
@@ -218,7 +225,10 @@ pub struct SetupParams {
     /// to numbers they are not configured for.
     pub called: Option<PartyNumber>,
     pub calling: Option<PartyNumber>,
-    pub hlc: Option<u8>,
+    /// High layer compatibility. For an H.320 terminal this is usually
+    /// [`Hlc::h221_videotelephony`]; [`Network::setup_additional`] turns
+    /// an "initial channel" octet 4a into "subsequent channel".
+    pub hlc: Option<Hlc>,
     pub display: Option<String>,
     /// Preferred B-channel; the other one is used if it is busy.
     pub bchannel: Option<BChannelId>,
@@ -299,7 +309,7 @@ struct Call {
     digits: String,
     calling: Option<PartyNumber>,
     bearer: BearerCapability,
-    hlc: Option<u8>,
+    hlc: Option<Hlc>,
     /// The SETUP we sent, for T303 retransmission.
     setup: Option<Message>,
     /// The cause to report and to put in RELEASE after T305.
@@ -513,6 +523,11 @@ impl Network {
             }
         };
         params.bchannel = None;
+        if let Some(h) = params.hlc.as_mut() {
+            if h.extended == Some(ie::hlc::EXT_H221_INITIAL) {
+                h.extended = Some(ie::hlc::EXT_H221_SUBSEQUENT);
+            }
+        }
         self.place(now, session, params)
     }
 
@@ -638,6 +653,12 @@ impl Network {
                 }
             }
             TimerKind::T303 => {
+                // A terminal rejected the broadcast SETUP and nobody else
+                // answered: clear with its cause instead of retrying.
+                if let Some(cause) = self.calls[&id].cause.clone() {
+                    self.clear(id, cause);
+                    return;
+                }
                 if t.expired == 0 {
                     let c = self.calls.get_mut(&id).unwrap();
                     let msg = c.setup.clone().unwrap();
@@ -742,7 +763,33 @@ impl Network {
             self.non_selected(ces, msg);
             return;
         }
+        if c.ces.is_none() && msg.msg_type == MT::ReleaseComplete {
+            // Q.931 table 9-1, T303: a RELEASE COMPLETE to a broadcast
+            // SETUP does not clear the call at once, since another
+            // terminal may still answer. Keep the cause for T303 expiry.
+            let cause = msg
+                .cause()
+                .cloned()
+                .unwrap_or(Cause::new(cv::NORMAL_UNSPECIFIED));
+            self.calls.get_mut(&id).unwrap().cause = Some(cause);
+            return;
+        }
         if c.ces.is_none() {
+            // First answer: the B-channel it names must be the one offered
+            // (EN 300 403-1 5.2.3.2), otherwise clear with cause 6.
+            let offered = c.bchannel;
+            if let Some(ChannelSelection::B(b)) = msg.channel_id().map(|ch| ch.selection) {
+                if b != offered && msg.msg_type != MT::Release {
+                    let call = self.calls.get_mut(&id).unwrap();
+                    call.ces = Some(ces);
+                    call.cause = Some(Cause::new(cv::CHANNEL_UNACCEPTABLE));
+                    let rel = Message::new(call.call_ref(), MT::Release)
+                        .with(Ie::Cause(Cause::new(cv::CHANNEL_UNACCEPTABLE)));
+                    self.send_on(id, rel);
+                    self.enter_release_request(now, id);
+                    return;
+                }
+            }
             self.calls.get_mut(&id).unwrap().ces = Some(ces);
             if let Some(s) = self.sessions.get_mut(&c_session(&self.calls, id)) {
                 s.ces.get_or_insert(ces);
@@ -916,7 +963,7 @@ impl Network {
                 digits,
                 calling: msg.calling().cloned(),
                 bearer,
-                hlc: hlc_of(&msg),
+                hlc: msg.hlc(),
                 setup: None,
                 cause: None,
                 announced: false,
@@ -982,10 +1029,14 @@ impl Network {
         self.send_on(id, m);
 
         let c = &self.calls[&id];
-        let (called, itc, ces) = (c.digits.clone(), c.bearer.itc, c.ces);
-        let existing = match self.cfg.associate {
-            Associate::Never => None,
-            Associate::SameNumber => self.find_session_for(&called, itc, ces),
+        let (called, itc, ces, hlc) = (c.digits.clone(), c.bearer.itc, c.ces, c.hlc);
+        // HLC octet 4a, when the terminal sends it, says outright whether
+        // this is the initial or a subsequent H.221 channel.
+        let existing = match (&self.cfg.associate, hlc.and_then(|h| h.extended)) {
+            (Associate::Never, _) => None,
+            (_, Some(ie::hlc::EXT_H221_SUBSEQUENT)) => self.find_session_for(None, itc, ces),
+            (_, Some(ie::hlc::EXT_H221_INITIAL | ie::hlc::EXT_H221_INITIAL_WITH_AUDIO)) => None,
+            (Associate::SameNumber, _) => self.find_session_for(Some(&called), itc, ces),
         };
         let (session, additional) = match existing {
             Some(s) => (s, true),
@@ -1011,9 +1062,14 @@ impl Network {
         self.event(ev);
     }
 
-    fn find_session_for(&self, called: &str, itc: u8, ces: Option<Ces>) -> Option<SessionId> {
+    fn find_session_for(
+        &self,
+        called: Option<&str>,
+        itc: u8,
+        ces: Option<Ces>,
+    ) -> Option<SessionId> {
         let candidates = self.sessions.iter().filter(|(_, s)| {
-            s.called == called
+            called.is_none_or(|n| s.called == n)
                 && s.itc == itc
                 && s.calls.len() == 1
                 && s.calls
@@ -1129,12 +1185,9 @@ impl Network {
             _ => None,
         });
         if state == Some(0) {
-            // The terminal has forgotten the call (5.8.11).
-            let cause = msg
-                .cause()
-                .cloned()
-                .unwrap_or(Cause::new(cv::TEMPORARY_FAILURE));
-            self.clear(id, cause);
+            // The terminal has forgotten the call: EN 300 403-1 5.8.11 c)
+            // says clear with cause 41.
+            self.clear(id, Cause::new(cv::TEMPORARY_FAILURE));
         } else if let Some(s) = state {
             let ours = self.calls[&id].state;
             self.diag(format!(
@@ -1162,7 +1215,7 @@ impl Network {
             .with_opt(params.display.clone().map(Ie::Display))
             .with_opt(params.calling.clone().map(Ie::CallingNumber))
             .with_opt(params.called.clone().map(Ie::CalledNumber))
-            .with_opt(params.hlc.map(ie::high_layer_compat))
+            .with_opt(params.hlc.map(Hlc::to_ie))
             .with(Ie::SendingComplete);
         let s = self.sessions.get_mut(&session).unwrap();
         s.calls.push(id);
@@ -1312,13 +1365,6 @@ impl Network {
 
 fn c_session(calls: &BTreeMap<CallId, Call>, id: CallId) -> SessionId {
     calls[&id].session
-}
-
-fn hlc_of(msg: &Message) -> Option<u8> {
-    match msg.find(ie_id::HLC)? {
-        Ie::Raw { data, .. } if data.len() >= 2 => Some(data[1] & 0x7F),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

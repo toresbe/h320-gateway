@@ -41,17 +41,99 @@ pub mod itc {
     pub const VIDEO: u8 = 0x18;
 }
 
-/// High layer characteristics identification (HLC octet 4).
+/// High layer characteristics identification (HLC octet 4) and the
+/// extended audiovisual characteristics (octet 4a), as EN 300 403-1
+/// V1.3.2 modifies table 4-15/Q.931.
 pub mod hlc {
     pub const TELEPHONY: u8 = 0x01;
     pub const FAX_G23: u8 = 0x04;
     pub const FAX_G4: u8 = 0x21;
-    /// SPEC-CHECK: Q.931 table 4-21 lists 0x60 as "videotelephony
-    /// (F.720, F.721, F.731 profile 1a)", 0x61 and 0x62 as F.702/F.731
-    /// audiovisual profiles. Confirm what the Vision 600 sends.
+    /// Audio visual videotelephony (F.720, F.721).
     pub const VIDEOTELEPHONY: u8 = 0x60;
-    pub const AUDIOVISUAL_1A: u8 = 0x61;
-    pub const AUDIOVISUAL_1B: u8 = 0x62;
+    /// Videoconferencing (F.730).
+    pub const VIDEOCONFERENCING: u8 = 0x61;
+    /// Audiographic conferencing (F.710, F.711).
+    pub const AUDIOGRAPHIC: u8 = 0x62;
+    /// Octet 4a: capability set of the initial channel of H.221.
+    pub const EXT_H221_INITIAL: u8 = 0x01;
+    /// Octet 4a: capability set of a subsequent channel of H.221. A
+    /// terminal that sends this is adding a channel to a call in progress.
+    pub const EXT_H221_SUBSEQUENT: u8 = 0x02;
+    /// Octet 4a: initial channel associated with an active 3.1 kHz audio
+    /// or speech call.
+    pub const EXT_H221_INITIAL_WITH_AUDIO: u8 = 0x21;
+}
+
+/// High layer compatibility (Q.931 4.5.17), ITU-T coding with a high
+/// layer protocol profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hlc {
+    /// See [`hlc`].
+    pub characteristics: u8,
+    /// Octet 4a, sent with the audiovisual characteristics.
+    pub extended: Option<u8>,
+}
+
+impl Hlc {
+    pub fn new(characteristics: u8) -> Self {
+        Hlc {
+            characteristics,
+            extended: None,
+        }
+    }
+
+    /// Videotelephony for one H.221 channel: the initial channel or a
+    /// subsequent one.
+    pub fn h221_videotelephony(subsequent: bool) -> Self {
+        Hlc {
+            characteristics: hlc::VIDEOTELEPHONY,
+            extended: Some(if subsequent {
+                hlc::EXT_H221_SUBSEQUENT
+            } else {
+                hlc::EXT_H221_INITIAL
+            }),
+        }
+    }
+
+    /// Parse the contents of a codeset 0 HLC element. Only ITU-T coding
+    /// is typed.
+    pub fn decode(d: &[u8]) -> Option<Self> {
+        let o3 = *d.first()?;
+        if (o3 >> 5) & 0x03 != 0 {
+            return None;
+        }
+        let o4 = *d.get(1)?;
+        let extended = if o4 & 0x80 == 0 {
+            d.get(2).map(|o| o & 0x7F)
+        } else {
+            None
+        };
+        Some(Hlc {
+            characteristics: o4 & 0x7F,
+            extended,
+        })
+    }
+
+    /// Whether octet 4a says this is a subsequent H.221 channel.
+    pub fn is_subsequent_channel(&self) -> bool {
+        self.extended == Some(hlc::EXT_H221_SUBSEQUENT)
+    }
+
+    pub fn to_ie(self) -> Ie {
+        let mut data = vec![0x91];
+        match self.extended {
+            Some(e) => {
+                data.push(self.characteristics & 0x7F);
+                data.push(0x80 | e);
+            }
+            None => data.push(0x80 | self.characteristics),
+        }
+        Ie::Raw {
+            codeset: 0,
+            id: id::HLC,
+            data,
+        }
+    }
 }
 
 /// Bearer capability (Q.931 4.5.5).
@@ -429,9 +511,5 @@ impl Ie {
 /// A HLC element for the given characteristics (ITU-T coding, high layer
 /// protocol profile interpretation).
 pub fn high_layer_compat(characteristics: u8) -> Ie {
-    Ie::Raw {
-        codeset: 0,
-        id: id::HLC,
-        data: vec![0x91, 0x80 | characteristics],
-    }
+    Hlc::new(characteristics).to_ie()
 }

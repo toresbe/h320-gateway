@@ -3,6 +3,7 @@ use super::{ie::id, DecodeError};
 /// Cause values (Q.850).
 pub mod cause_value {
     pub const UNALLOCATED_NUMBER: u8 = 1;
+    pub const CHANNEL_UNACCEPTABLE: u8 = 6;
     pub const NORMAL_CLEARING: u8 = 16;
     pub const USER_BUSY: u8 = 17;
     pub const NO_USER_RESPONDING: u8 = 18;

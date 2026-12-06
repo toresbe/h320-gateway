@@ -476,14 +476,14 @@ fn link_loss() {
     assert_eq!(h.net.call_state(active), Some(State::Active));
 
     // Link returns within T309: call survives.
-    h.advance(Duration::from_secs(10));
+    h.advance(Duration::from_secs(3));
     h.net.link_up(TE);
     h.advance(Duration::from_secs(100));
     assert_eq!(h.net.call_state(active), Some(State::Active));
 
     // Link lost for good.
     h.net.link_down(h.now, TE);
-    h.advance(Duration::from_secs(90));
+    h.advance(Duration::from_secs(6));
     assert!(h.net.call_state(active).is_none());
 }
 
@@ -517,6 +517,11 @@ fn rejection_of_outgoing_call() {
         TE,
         answer(cr, MT::ReleaseComplete).with(Ie::Cause(Cause::new(cv::INCOMPATIBLE_DESTINATION))),
     );
+    // On a broadcast SETUP another terminal could still answer, so the
+    // call clears only when T303 runs out.
+    assert!(h.drain().is_empty());
+    assert_eq!(h.net.call_state(call), Some(State::CallPresent));
+    h.advance(Duration::from_secs(4));
     let a = h.drain();
     assert!(a.iter().any(|x| matches!(x,
         Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::INCOMPATIBLE_DESTINATION)));
@@ -563,4 +568,81 @@ fn wrong_state_messages_get_status() {
     assert_eq!(st.msg_type, MT::Status);
     assert_eq!(st.cause().unwrap().value, cv::WRONG_MESSAGE_FOR_STATE);
     assert!(st.ies.contains(&Ie::CallState(10)));
+}
+
+fn with_hlc(m: Message, h: Hlc) -> Message {
+    m.with(h.to_ie())
+}
+
+#[test]
+fn hlc_subsequent_channel_joins_session_whatever_the_number() {
+    let mut h = Harness::new();
+    h.rx(
+        TE,
+        with_hlc(setup(1, "777", true), Hlc::h221_videotelephony(false)),
+    );
+    let (c1, s1, ..) = incoming(&h.drain()).unwrap();
+    h.net.connect(c1).unwrap();
+    h.drain();
+    h.rx(
+        TE,
+        with_hlc(setup(2, "778", true), Hlc::h221_videotelephony(true)),
+    );
+    let a = h.drain();
+    let (_, s2, additional, ..) = incoming(&a).unwrap();
+    assert!(additional);
+    assert_eq!(s1, s2);
+    assert!(a.iter().any(|x| matches!(x,
+        Action::Event(Event::IncomingCall { hlc: Some(h), .. }) if h.is_subsequent_channel())));
+}
+
+#[test]
+fn hlc_initial_channel_never_joins() {
+    let mut h = Harness::new();
+    h.rx(TE, setup(1, "777", true));
+    let (_, s1, ..) = incoming(&h.drain()).unwrap();
+    h.rx(
+        TE,
+        with_hlc(setup(2, "777", true), Hlc::h221_videotelephony(false)),
+    );
+    let (_, s2, additional, ..) = incoming(&h.drain()).unwrap();
+    assert!(!additional);
+    assert_ne!(s1, s2);
+}
+
+#[test]
+fn additional_outgoing_call_marks_hlc_subsequent() {
+    let mut h = Harness::new();
+    let mut p = SetupParams::h320(Some("1"), None);
+    p.hlc = Some(Hlc::h221_videotelephony(false));
+    let (_, session) = h.net.setup(h.now, p).unwrap();
+    let (_, s1) = single(h.sent());
+    assert_eq!(s1.hlc(), Some(Hlc::h221_videotelephony(false)));
+    h.rx(TE, answer(s1.call_ref.value as u8, MT::Connect));
+    h.drain();
+    h.net.setup_additional(h.now, session).unwrap();
+    let (_, s2) = single(h.sent());
+    assert_eq!(s2.hlc(), Some(Hlc::h221_videotelephony(true)));
+}
+
+#[test]
+fn first_answer_naming_another_channel_is_cleared() {
+    let mut h = Harness::new();
+    let (call, _) = h
+        .net
+        .setup(h.now, SetupParams::h320(Some("1"), None))
+        .unwrap();
+    let cr = single(h.sent()).1.call_ref.value as u8;
+    h.rx(
+        TE,
+        answer(cr, MT::CallProceeding).with(Ie::ChannelId(ChannelId::exclusive(BChannelId::B2))),
+    );
+    let (dest, rel) = single(h.sent());
+    assert_eq!(dest, L2Dest::Link(TE));
+    assert_eq!(rel.msg_type, MT::Release);
+    assert_eq!(rel.cause().unwrap().value, cv::CHANNEL_UNACCEPTABLE);
+    h.rx(TE, answer(cr, MT::ReleaseComplete));
+    let a = h.drain();
+    assert!(a.iter().any(|x| matches!(x,
+        Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::CHANNEL_UNACCEPTABLE)));
 }

@@ -9,7 +9,7 @@ mod cause;
 pub mod ie;
 
 pub use cause::{cause_value, location, Cause};
-pub use ie::{BearerCapability, ChannelId, ChannelSelection, Ie, PartyNumber, Progress};
+pub use ie::{BearerCapability, ChannelId, ChannelSelection, Hlc, Ie, PartyNumber, Progress};
 
 use std::fmt;
 
@@ -341,6 +341,18 @@ impl Message {
         })
     }
 
+    /// The first ITU-T coded High layer compatibility element.
+    pub fn hlc(&self) -> Option<Hlc> {
+        self.ies.iter().find_map(|ie| match ie {
+            Ie::Raw {
+                codeset: 0,
+                id,
+                data,
+            } if *id == ie::id::HLC => Hlc::decode(data),
+            _ => None,
+        })
+    }
+
     pub fn keypad(&self) -> Option<&str> {
         self.ies.iter().find_map(|ie| match ie {
             Ie::Keypad(k) => Some(k.as_str()),
@@ -415,6 +427,27 @@ mod tests {
             });
         let bytes = m.encode();
         assert_eq!(Message::decode(&bytes).unwrap(), m);
+    }
+
+    #[test]
+    fn hlc_with_extended_audiovisual_octet() {
+        for h in [
+            ie::Hlc::new(ie::hlc::TELEPHONY),
+            ie::Hlc::h221_videotelephony(false),
+            ie::Hlc::h221_videotelephony(true),
+        ] {
+            let m = Message::new(CallRef::bri(1, false), MessageType::Setup).with(h.to_ie());
+            assert_eq!(Message::decode(&m.encode()).unwrap().hlc(), Some(h));
+        }
+        let ie = ie::Hlc::h221_videotelephony(true).to_ie();
+        assert_eq!(
+            ie,
+            Ie::Raw {
+                codeset: 0,
+                id: ie::id::HLC,
+                data: vec![0x91, 0x60, 0x82]
+            }
+        );
     }
 
     #[test]
