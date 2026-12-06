@@ -14,3 +14,9 @@ rust-version = "1.80"
 # upstream fixes it, debug builds wrap too, so tests behave like release.
 [profile.dev.package.oxideav-g728]
 overflow-checks = false
+opt-level = 3
+
+# The codecs run in real time in the end-to-end tests (16 G.728 coders
+# across four parallel calls); unoptimized they starve a 4-core CI runner.
+[profile.dev.package.audio]
+opt-level = 3
