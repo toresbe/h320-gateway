@@ -1,0 +1,65 @@
+# Test rig: Asterisk 22 plus SIP endpoints on a private bridge network.
+#
+#   docker compose -f rig/docker-compose.yml up -d asterisk
+#   rig/run-test.sh            # automated call 100 -> 200 through Asterisk
+#
+# See rig/README.md.
+
+name: h320-rig
+
+networks:
+  rig:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+x-sipua: &sipua
+  build:
+    context: ..
+    dockerfile: rig/${SIPUA_DOCKERFILE:-sipua.Dockerfile}
+  image: h320-gateway/sipua:dev
+  depends_on: [asterisk]
+  environment:
+    RUST_LOG: ${RUST_LOG:-info}
+
+services:
+  asterisk:
+    image: andrius/asterisk:22.8-cert5_debian-trixie
+    networks:
+      rig:
+        ipv4_address: 172.30.0.10
+    volumes:
+      - ./asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./asterisk/logger.conf:/etc/asterisk/logger.conf:ro
+      - ./asterisk/modules.conf:/etc/asterisk/modules.conf:ro
+    # SIP is published so a softphone on the host can register as 300.
+    # Media to the host needs the RTP range too.
+    ports:
+      - "5060:5060/udp"
+      - "30000-30200:30000-30200/udp"
+
+  # Stands in for the gateway: registers as 100.
+  gateway:
+    <<: *sipua
+    networks:
+      rig:
+        ipv4_address: 172.30.0.20
+    profiles: [test]
+    command: >-
+      --user 100 --password gw100 --proxy 172.30.0.10:5060
+      --local-ip 172.30.0.20 --call ${CALL_TARGET:-200}
+      --duration ${CALL_SECS:-10} --expect-media
+
+  # Test peer: registers as 200 and answers.
+  peer:
+    <<: *sipua
+    networks:
+      rig:
+        ipv4_address: 172.30.0.21
+    profiles: [test]
+    command: >-
+      --user 200 --password peer200 --proxy 172.30.0.10:5060
+      --local-ip 172.30.0.21 --answer
+      --duration ${CALL_SECS:-10} --expect-media
