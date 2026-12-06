@@ -16,6 +16,10 @@
 //! only the reconstructed value differs. No decoding or re-encoding is
 //! needed, so there is no tandem loss and no added delay.
 //!
+//! [`Encoder`] and [`Decoder`] (in [`codec`]) are a full G.722 codec,
+//! bit-exact on the ITU Appendix II sequences, for when PCM is needed.
+//! The rate conversion itself does not use them.
+//!
 //! The fill bits are chosen per codeword so that the 64 kbit/s decoder's
 //! output level is as close as possible to what a mode 2 or mode 3
 //! decoder would output (see [`fill_bits`]).
@@ -28,6 +32,10 @@
 //! The layout is confirmed by H.221 (03/2009) figure 5d (bits 1 to 8 are
 //! H H L L L L L L, with the last one or two L positions not audio at 56 and
 //! 48 kbit/s) and G.722 (1988) section 1.4.4 (IH1 is sent first).
+
+pub mod codec;
+
+pub use codec::{Decoder, Encoder};
 
 /// G.722 mode, by the bit rate given to audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,16 +73,16 @@ impl Rate {
 // 6-bit lower-band codeword. These are G.722 tables 14, 17 and 18 scaled
 // by 8 and signed, in the layout spandsp uses (public domain, from the
 // CMU G.722 codec). Entries for unused codewords repeat a neighbour.
-const QM4: [i32; 16] = [
+pub(crate) const QM4: [i32; 16] = [
     0, -20456, -12896, -8968, -6288, -4240, -2584, -1200, 20456, 12896, 8968, 6288, 4240, 2584,
     1200, 0,
 ];
-const QM5: [i32; 32] = [
+pub(crate) const QM5: [i32; 32] = [
     -280, -280, -23352, -17560, -14120, -11664, -9752, -8184, -6864, -5712, -4696, -3784, -2960,
     -2208, -1520, -880, 23352, 17560, 14120, 11664, 9752, 8184, 6864, 5712, 4696, 3784, 2960, 2208,
     1520, 880, 280, -280,
 ];
-const QM6: [i32; 64] = [
+pub(crate) const QM6: [i32; 64] = [
     -136, -136, -136, -136, -24808, -21904, -19008, -16704, -14984, -13512, -12280, -11192, -10232,
     -9360, -8576, -7856, -7192, -6576, -6000, -5456, -4944, -4464, -4008, -3576, -3168, -2776,
     -2400, -2032, -1688, -1360, -1040, -728, 24808, 21904, 19008, 16704, 14984, 13512, 12280,
@@ -152,7 +160,6 @@ pub fn from_64k(octet: u8, rate: Rate) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ezk_g722::libg722::{decoder::Decoder, encoder::Encoder, Bitrate};
 
     #[test]
     fn masks() {
@@ -213,21 +220,24 @@ mod tests {
     #[test]
     fn converted_stream_tracks_reduced_rate_decoder() {
         let pcm = test_signal(32000);
-        let full = Encoder::new(Bitrate::Mode1_64000, false, false).encode(&pcm);
-        for (rate, bitrate) in [
-            (Rate::K56, Bitrate::Mode2_56000),
-            (Rate::K48, Bitrate::Mode3_48000),
-        ] {
+        let mut full = vec![];
+        Encoder::new().encode(&pcm, &mut full);
+        let decode = |rate: Rate, octets: &[u8]| {
+            let mut out = vec![];
+            Decoder::new(rate).decode(octets, &mut out);
+            out
+        };
+        let own = decode(Rate::K64, &full);
+        eprintln!(
+            "K64 round trip: {:.1} dB",
+            snr_db(&pcm[..pcm.len() - 22], &own[22..])
+        );
+        for rate in [Rate::K56, Rate::K48] {
             let reduced: Vec<u8> = full.iter().map(|&o| from_64k(o, rate)).collect();
-            // spandsp's unpacked reduced-rate decoder takes the codeword
-            // right-aligned.
-            let right: Vec<u8> = reduced.iter().map(|&o| o >> rate.dropped_bits()).collect();
-            let reference = Decoder::new(bitrate, false, false).decode(&right);
-
+            let reference = decode(rate, &reduced);
             let converted: Vec<u8> = reduced.iter().map(|&o| to_64k(o, rate)).collect();
-            let ours = Decoder::new(Bitrate::Mode1_64000, false, false).decode(&converted);
-
-            let zero_fill = Decoder::new(Bitrate::Mode1_64000, false, false).decode(&reduced);
+            let ours = decode(Rate::K64, &converted);
+            let zero_fill = decode(Rate::K64, &reduced);
 
             let snr = snr_db(&reference, &ours);
             let snr_zero = snr_db(&reference, &zero_fill);
@@ -238,5 +248,25 @@ mod tests {
             assert!(snr > 25.0, "{rate:?}: {snr:.1} dB");
             assert!(snr >= snr_zero, "{rate:?}: chosen fill worse than zeros");
         }
+    }
+
+    #[test]
+    fn round_trip_at_64k() {
+        let pcm = test_signal(16000);
+        let mut octets = vec![];
+        Encoder::new().encode(&pcm, &mut octets);
+        let mut out = vec![];
+        Decoder::new(Rate::K64).decode(&octets, &mut out);
+        // The two QMFs together delay the signal by 22 samples.
+        let snr = snr_db(&pcm[..pcm.len() - 22], &out[22..]);
+        assert!(snr > 20.0, "{snr:.1} dB");
+    }
+
+    #[test]
+    fn first_codeword_after_reset() {
+        // G.722 Appendix II: the first code after reset for zero input in
+        // T2R1 is IH = 3, IL = 58.
+        assert_eq!(Encoder::new().encode_subbands(0, 0), 0xFA);
+        assert_eq!(Encoder::new().encode_pair(0, 0), 0xFA);
     }
 }

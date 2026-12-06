@@ -1,7 +1,7 @@
 [package]
 name = "audio"
 version = "0.1.0"
-description = "Audio for H.320: G.728 codec, G.722 rate conversion, G.711 A-law repacking"
+description = "Audio for H.320: G.728 and G.722 codecs, G.722 rate conversion, G.711 A-law repacking"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,7 +13,3 @@ rust-version = "1.95"
 # Pure-Rust G.728 (MIT). Pinned exactly: 0.0.x releases may break the API.
 oxideav-g728 = "=0.0.8"
 
-[dev-dependencies]
-# spandsp-derived G.722 codec (MIT translation of public-domain C), used
-# only to check the G.722 rate conversion against a real decoder.
-ezk-g722 = "=0.1.2"

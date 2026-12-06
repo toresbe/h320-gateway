@@ -11,7 +11,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | Crate | What it does | State |
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
-| `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 bit-exact on the ITU Appendix I vectors; G.722 checked against spandsp |
+| `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 codec and 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 bit-exact on the ITU Appendix I vectors; G.722 codec spandsp-derived |
 | `h242` | Capability exchange and mode control | Not started |
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |

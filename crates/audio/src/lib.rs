@@ -11,6 +11,9 @@
 //! | G.722, 56 or 48 kbit/s | 7 or 6 | G.722 at 64, low bits filled in | [`g722`] |
 //! | G.728, 16 kbit/s | 2 | decoded, then PCMA | [`g728`] |
 //!
+//! The G.728 and G.722 codecs are checked against their ITU test vectors
+//! by `tests/itu_vectors.rs` and `tests/itu_g722.rs` (vectors not included).
+//!
 //! Audio octets are taken as `h221::Allocation::demux` delivers them:
 //! audio bits MSB-aligned (H.221 bit 1 is the MSB of a `u8`), other bits
 //! ignored. Nothing here depends on the `h221` crate, so it can be tested
