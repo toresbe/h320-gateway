@@ -36,15 +36,15 @@ Details that could not yet be checked against the full tables are marked
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
 
-The H.242 code follows ETSI ETS 300 143 (the European text of H.242),
-ETS 300 144 §10 for code values and H.230 (1990) for control and
-indication. Its `SPEC-CHECK` items:
+The H.242 code takes its BAS values from ITU-T H.221 (03/2009) Annex A, and
+its procedures from ETSI ETS 300 143 (the European text of H.242) and H.230
+(1990), until the current H.242 and H.230 texts are at hand. Its
+`SPEC-CHECK` items:
 
-- The BAS values in `h242::codes`, read from text extractions of the tables.
-- The C&I escape: (111)[17] per H.230, though one table extraction says [19].
-- The length byte after start-MBE and NS-cap/NS-comm, and MBE contents.
-- That each picture format code (QCIF, CIF) is followed by its MPI code.
-- Which capabilities imply others (G.722 and G.728 caps imply G.711).
+- The H.230 C&I table values, from the 1990 edition.
+- Which G.711 law the G.722 and G.728 capabilities imply (both assumed).
+- What an additional channel sends in its BAS once it is in use (here it
+  keeps sending its channel number, Table A.5).
 - The Vision 600's capability set in `h242::sim::vision600_caps`, a guess.
 - The T1 restart limit and the window for answering a far-end exchange.
 

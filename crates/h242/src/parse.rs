@@ -22,7 +22,7 @@ pub enum BasItem {
     Command(BasCode),
     /// An H.230 control or indication signal.
     Ci(ControlIndication),
-    /// A single byte extension other than C&I: the escape value (16..=23)
+    /// A single byte extension other than C&I: the escape value (0..=23)
     /// and the byte that followed.
     Sbe { table: u8, value: u8 },
     /// A multiple byte extension: the bytes after the length.
@@ -62,8 +62,9 @@ impl BasItem {
     }
 }
 
-/// SPEC-CHECK: assumes the byte after start-MBE / NS-cap / NS-comm counts
-/// the bytes that follow it.
+/// H.221 A.9: start-MBE, NS-cap and NS-comm are followed by a byte N and
+/// then N bytes. MBE contents are defined in H.230; NS messages start with
+/// a 2-byte T.35 country code and a 2-byte manufacturer code.
 fn with_length(start: BasCode, data: &[u8]) -> Vec<BasCode> {
     let len = u8::try_from(data.len()).expect("extension longer than 255 bytes");
     let mut v = vec![start, BasCode(len)];
@@ -167,7 +168,7 @@ impl BasParser {
                     self.state = State::Length(Long::NsComm);
                     return None;
                 }
-                _ if (16..=23).contains(&code.value()) => {
+                _ if code.value() <= 23 => {
                     self.state = State::Sbe(code.value());
                     return None;
                 }

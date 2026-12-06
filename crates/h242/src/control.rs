@@ -394,6 +394,8 @@ impl Control {
             t2: Some(T2_MS),
             ..Chan::default()
         };
+        // H.221 Table A.5: an additional channel names itself in its BAS.
+        // SPEC-CHECK: whether it should send anything else once in use.
         c.tx.idle = vec![codes::channel_number(ch as u8 + 1)];
         self.chans[ch] = c;
     }

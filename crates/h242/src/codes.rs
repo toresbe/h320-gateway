@@ -1,15 +1,14 @@
 //! BAS code values used by H.242, on top of the ones in [`h221::bas::codes`].
 //!
-//! Values come from ETS 300 144 §10 (Table 8) and H.230 (1990).
-//! SPEC-CHECK: every value here was read from a text extraction of the
-//! tables, not the printed tables, and needs confirming against ITU-T H.221
-//! Annex A before it is relied on with a real terminal.
+//! Values are from ITU-T H.221 (03/2009) Annex A, Table A.1.
 
 use h221::BasCode;
 
 pub use h221::bas::codes::*;
 
 // Attribute 000: audio commands (framed modes).
+/// Sent by a channel aggregation unit (H.244). Not a mode change.
+pub const CAPEX: BasCode = BasCode::new(0b000, 1);
 /// G.711 A-law, framed (mode 0F): audio in bits 1-7.
 pub const AUDIO_ALAW_0F: BasCode = BasCode::new(0b000, 18);
 /// G.711 mu-law, framed (mode 0F): audio in bits 1-7.
@@ -24,9 +23,10 @@ pub const AUDIO_OFF_F: BasCode = BasCode::new(0b000, 31);
 pub const fn rate(channels: u8) -> BasCode {
     BasCode::new(0b001, channels - 1)
 }
-/// Loss of the initial channel.
+/// Designates a new initial channel, after loss of the old one.
 pub const LOSS_IC: BasCode = BasCode::new(0b001, 17);
-/// Sent on an additional channel to give its number, n = 2..=6.
+/// Sent in the BAS of additional channel number `n` (2..=15) to identify
+/// it (Table A.5). The channel number is also in the FAS.
 pub const fn channel_number(n: u8) -> BasCode {
     BasCode::new(0b001, 16 + n)
 }
@@ -34,6 +34,8 @@ pub const fn channel_number(n: u8) -> BasCode {
 // Attribute 010: video and other commands.
 pub const VIDEO_OFF: BasCode = BasCode::new(0b010, 0);
 pub const VIDEO_H261: BasCode = BasCode::new(0b010, 1);
+pub const VIDEO_H263: BasCode = BasCode::new(0b010, 2);
+pub const VIDEO_H264: BasCode = BasCode::new(0b010, 4);
 /// Freeze picture request (H.230 VCF).
 pub const VCF: BasCode = BasCode::new(0b010, 16);
 /// Fast update request (H.230 VCU).
@@ -56,11 +58,18 @@ pub const CAP_AU_16K: BasCode = BasCode::new(0b100, 5);
 pub const fn cap_channels(n: u8) -> BasCode {
     BasCode::new(0b100, 15 + n)
 }
+/// Can only work at p x 56 kbit/s ("Restrict_required").
 pub const CAP_RESTRICT: BasCode = BasCode::new(0b100, 22);
+/// Filler with no meaning.
+pub const CAP_NULL: BasCode = BasCode::new(0b100, 14);
 
 // Attribute 101: video, MBE and encryption capabilities.
+/// H.261 QCIF only; followed by one MPI code.
 pub const CAP_QCIF: BasCode = BasCode::new(0b101, 20);
+/// H.261 CIF and QCIF; followed by two MPI codes, QCIF's then CIF's.
 pub const CAP_CIF: BasCode = BasCode::new(0b101, 21);
+/// Can accept the H.263 MBE capabilities (H.242 §5.2).
+pub const CAP_H263: BasCode = BasCode::new(0b101, 26);
 /// Minimum picture interval `n`/29.97 s, n = 1..=4.
 pub const fn cap_mpi(n: u8) -> BasCode {
     BasCode::new(0b101, 21 + n)
@@ -69,12 +78,15 @@ pub const CAP_ENCRYP: BasCode = BasCode::new(0b101, 30);
 pub const CAP_MBE: BasCode = BasCode::new(0b101, 31);
 
 // Attribute 111: escape codes.
-/// High speed data table (single byte extension).
+/// Escape values (111)[0..=23] are single byte extensions: the next BAS
+/// is an entry of the table they point to. [0..=14] are class/reserved and
+/// are skipped as unknown SBE.
+pub const ESC_TABLE_A6: u8 = 15;
+/// Table A.2: Au-ISO and high speed data.
 pub const ESC_HSD: u8 = 16;
-/// H.230 control and indication table (single byte extension).
-/// SPEC-CHECK: H.230 (1990) gives (111)[17]; one ETS 300 144 table
-/// extraction labels [19] as C&I instead.
+/// H.230 control and indication table.
 pub const ESC_CI: u8 = 17;
+pub const ESC_TABLE_A4: u8 = 18;
 /// Capability marker: starts a capability set.
 pub const CAP_MARK: BasCode = BasCode::new(0b111, 24);
 /// Start of a multiple byte extension.

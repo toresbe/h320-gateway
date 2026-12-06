@@ -13,8 +13,8 @@
 //! - [`sim`] is a simulated H.320 terminal and ISDN line for tests.
 //! - [`check`] validates BAS sequences against the H.242 rules.
 //!
-//! Sources: ETSI ETS 300 143 (H.242), ETS 300 144 (H.221) and ITU-T H.230
-//! (1990). Details not yet confirmed against the current ITU-T texts are
+//! Sources: ITU-T H.221 (03/2009) Annex A for BAS values, ETSI ETS 300 143
+//! (H.242) for procedures, and ITU-T H.230 (1990). Details not yet confirmed against the current ITU-T texts are
 //! marked `SPEC-CHECK`.
 
 pub mod caps;

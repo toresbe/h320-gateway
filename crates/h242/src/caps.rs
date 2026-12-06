@@ -68,10 +68,10 @@ impl CapabilitySet {
     /// Whether audio in `mode` may be sent to a terminal with these
     /// capabilities.
     ///
-    /// SPEC-CHECK: ETS 300 144 §10.1.5 says the G.722 and 16 kbit/s
-    /// capabilities include G.711 decoding; this assumes both laws. It also
-    /// assumes G.722-48 covers G.722 at 56 kbit/s (mode 2), since it is the
-    /// same decoder.
+    /// Per H.221 A.5, G.722-64 means G.722 mode 1 (unframed, so of no use
+    /// here) and G.711; G.722-48 means G.722 modes 1 to 3 and G.711; G.728
+    /// includes G.711. SPEC-CHECK: A.5 does not say which G.711 law those
+    /// imply; this assumes both.
     pub fn supports_audio(&self, mode: AudioMode) -> bool {
         let a = &self.audio;
         let any_wide = a.g722_64 || a.g722_48 || a.g728;
@@ -79,14 +79,12 @@ impl CapabilitySet {
             AudioMode::Off => true,
             AudioMode::G711A => a.alaw || any_wide,
             AudioMode::G711U => a.ulaw || any_wide,
-            AudioMode::G722_56 | AudioMode::G722_48 => a.g722_64 || a.g722_48,
+            AudioMode::G722_56 | AudioMode::G722_48 => a.g722_48,
             AudioMode::G728 => a.g728,
         }
     }
 
     /// The capability codes, in sending order, without the marker.
-    ///
-    /// SPEC-CHECK: each picture format code is followed by its MPI code.
     pub fn to_codes(&self) -> Vec<BasCode> {
         let mut v = Vec::new();
         let a = &self.audio;
@@ -109,10 +107,13 @@ impl CapabilitySet {
             v.push(CAP_RESTRICT);
         }
         if let Some(h) = self.h261 {
-            v.push(CAP_QCIF);
+            // H.221 A.6: QCIF-only takes one MPI; CIF takes QCIF's then CIF's.
+            match h.cif_mpi {
+                None => v.push(CAP_QCIF),
+                Some(_) => v.push(CAP_CIF),
+            }
             v.push(cap_mpi(h.qcif_mpi.clamp(1, 4)));
             if let Some(m) = h.cif_mpi {
-                v.push(CAP_CIF);
                 v.push(cap_mpi(m.clamp(1, 4)));
             }
         }
@@ -143,16 +144,12 @@ impl CapabilitySet {
 
     /// Builds a set from the items received between two markers.
     pub fn from_items(items: &[BasItem]) -> Self {
-        #[derive(PartialEq)]
-        enum Fmt {
-            None,
-            Qcif,
-            Cif,
-        }
         let mut s = Self::default();
-        let mut qcif: Option<Option<u8>> = None;
-        let mut cif: Option<Option<u8>> = None;
-        let mut last = Fmt::None;
+        // MPI codes still expected after an H.261 format code, in order.
+        let mut want_mpi: Vec<bool> = Vec::new(); // true = CIF's MPI
+        let mut qcif: Option<u8> = None;
+        let mut cif: Option<u8> = None;
+        let mut seen_format = false;
         for item in items {
             let code = match item {
                 BasItem::Capability(c) => *c,
@@ -170,7 +167,7 @@ impl CapabilitySet {
                 _ => continue,
             };
             match code {
-                CAP_NEUTRAL => {}
+                CAP_NEUTRAL | CAP_NULL => {}
                 CAP_ALAW => s.audio.alaw = true,
                 CAP_ULAW => s.audio.ulaw = true,
                 CAP_G722_64 => s.audio.g722_64 = true,
@@ -178,12 +175,12 @@ impl CapabilitySet {
                 CAP_AU_16K => s.audio.g728 = true,
                 CAP_RESTRICT => s.restrict = true,
                 CAP_QCIF => {
-                    qcif = Some(None);
-                    last = Fmt::Qcif;
+                    seen_format = true;
+                    want_mpi = vec![false];
                 }
                 CAP_CIF => {
-                    cif = Some(None);
-                    last = Fmt::Cif;
+                    seen_format = true;
+                    want_mpi = vec![false, true];
                 }
                 CAP_ENCRYP => s.encryption = true,
                 CAP_MBE => s.mbe_cap = true,
@@ -191,24 +188,25 @@ impl CapabilitySet {
                     s.channels = s.channels.max(c.value() - 15);
                 }
                 c if c.0 >> 5 == 0b101 && (22..=25).contains(&c.value()) => {
-                    let mpi = Some(c.value() - 21);
-                    match last {
-                        Fmt::Qcif => qcif = Some(mpi),
-                        Fmt::Cif => cif = Some(mpi),
-                        Fmt::None => s.other.push(c),
+                    let mpi = c.value() - 21;
+                    if want_mpi.is_empty() {
+                        s.other.push(c);
+                    } else if want_mpi.remove(0) {
+                        cif = Some(mpi);
+                    } else {
+                        qcif = Some(mpi);
                     }
                 }
                 c => s.other.push(c),
             }
         }
-        // SPEC-CHECK: a format without an MPI code is taken as MPI 4 (the
-        // slowest), and CIF implies QCIF at the same MPI.
-        let cif = cif.map(|m| m.unwrap_or(4));
-        let qcif = qcif.map(|m| m.unwrap_or(4)).or(cif);
-        if let Some(q) = qcif {
+        if seen_format {
+            // A missing MPI is taken as 4, the slowest. Not in the spec;
+            // it only matters for a malformed set.
+            let cif_listed = cif.is_some() || want_mpi.contains(&true);
             s.h261 = Some(H261Caps {
-                qcif_mpi: q,
-                cif_mpi: cif,
+                qcif_mpi: qcif.unwrap_or(4),
+                cif_mpi: cif_listed.then(|| cif.unwrap_or(4)),
             });
         }
         s
@@ -258,13 +256,23 @@ mod tests {
     }
 
     #[test]
-    fn cif_implies_qcif() {
-        let items = parse_all(&[CAP_CIF, cap_mpi(2)]);
+    fn cif_takes_two_mpis() {
+        let items = parse_all(&[CAP_CIF, cap_mpi(1), cap_mpi(3), CAP_NULL]);
+        let caps = CapabilitySet::from_items(&items);
         assert_eq!(
-            CapabilitySet::from_items(&items).h261,
+            caps.h261,
+            Some(H261Caps {
+                qcif_mpi: 1,
+                cif_mpi: Some(3)
+            })
+        );
+        assert_eq!(caps.to_codes(), vec![CAP_CIF, cap_mpi(1), cap_mpi(3)]);
+        let qcif = CapabilitySet::from_items(&parse_all(&[CAP_QCIF, cap_mpi(2)]));
+        assert_eq!(
+            qcif.h261,
             Some(H261Caps {
                 qcif_mpi: 2,
-                cif_mpi: Some(2)
+                cif_mpi: None
             })
         );
     }
@@ -276,5 +284,9 @@ mod tests {
         c.audio.g728 = true;
         assert!(c.supports_audio(AudioMode::G711A));
         assert!(!c.supports_audio(AudioMode::G722_48));
+        c.audio.g722_64 = true;
+        assert!(!c.supports_audio(AudioMode::G722_56));
+        c.audio.g722_48 = true;
+        assert!(c.supports_audio(AudioMode::G722_56));
     }
 }
