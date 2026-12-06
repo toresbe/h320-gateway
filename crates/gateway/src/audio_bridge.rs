@@ -114,7 +114,7 @@ impl Up2 {
 
 /// 16 to 8 kHz by averaging pairs (a crude low-pass; see [`Up2`]).
 fn down2(input: &[i16], out: &mut Vec<i16>) {
-    for p in input.chunks_exact(2) {
+    for p in input.as_chunks::<2>().0 {
         out.push(((i32::from(p[0]) + i32::from(p[1])) / 2) as i16);
     }
 }
