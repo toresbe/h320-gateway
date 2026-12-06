@@ -1,0 +1,15 @@
+[package]
+name = "audio"
+version = "0.1.0"
+description = "Audio for H.320: G.728 and G.722 codecs, G.722 rate conversion, G.711 A-law repacking"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# oxideav-g728 (through oxideav-core) needs a newer compiler than the
+# workspace minimum.
+rust-version = "1.95"
+
+[dependencies]
+# Pure-Rust G.728 (MIT). Pinned exactly: 0.0.x releases may break the API.
+oxideav-g728 = "=0.0.8"
+
