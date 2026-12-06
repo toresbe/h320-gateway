@@ -97,7 +97,9 @@ fn g722_itu_sequences() {
             checked += 1;
         }
     }
-    for stem in ["bt2r1", "bt2r2", "bt1d3"] {
+    // Decoder references are named by class T3: bt3l{k}.rc{mode} for RL and
+    // bt3h{k}.rc0 for RH (the same for every mode).
+    for (k, stem) in [(1, "bt2r1"), (2, "bt2r2"), (3, "bt1d3")] {
         let Some(c) = find(&dir, &format!("{stem}.cod")) else {
             continue;
         };
