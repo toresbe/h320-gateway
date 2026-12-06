@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 
 use h221::bits::{BitWriter, Frame};
+use h221::multichannel::frame_key;
 use h221::{Aligner, Allocation, Receiver, RxEvent, Transmitter, OCTETS_PER_FRAME};
 
 use crate::control::{ChannelStatus, Config, Control, Event};
@@ -47,7 +48,15 @@ pub struct Link {
     io: Vec<Option<ChanIo>>,
     frames_sent: u64,
     aligner: Aligner,
-    aligner_mode: Option<Mode>,
+    /// Initial-channel frames are going through the aligner.
+    aligning: bool,
+    /// Keys of initial-channel frames in the aligner, with their mode.
+    aligned_modes: VecDeque<(u8, Mode)>,
+    /// The far end's mode for the frames being demultiplexed now, and
+    /// changes still to come: (first frame `seq` of the initial channel,
+    /// new mode).
+    frame_mode: Mode,
+    mode_changes: VecDeque<(u64, Mode)>,
     media: VecDeque<RxMedia>,
     events: VecDeque<Event>,
 }
@@ -63,7 +72,10 @@ impl Link {
             io,
             frames_sent: 0,
             aligner: Aligner::new(n),
-            aligner_mode: None,
+            aligning: false,
+            aligned_modes: VecDeque::new(),
+            frame_mode: Mode::INITIAL,
+            mode_changes: VecDeque::new(),
             media: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -131,7 +143,20 @@ impl Link {
             RxEvent::MultiframeAligned => io.status.multiframe_aligned = true,
             RxEvent::MultiframeAlignmentLost => io.status.multiframe_aligned = false,
             RxEvent::RemoteAlarm(a) => io.status.remote_alarm = a,
-            RxEvent::Bas { code, .. } => self.control.rx_bas(ch, code),
+            RxEvent::Bas { code, seq, .. } => {
+                self.control.rx_bas(ch, code);
+                if ch == 0 {
+                    let mode = self.control.rx_mode();
+                    let last = self
+                        .mode_changes
+                        .back()
+                        .map_or(self.frame_mode, |&(_, m)| m);
+                    if mode != last {
+                        // Effective from the next sub-multiframe.
+                        self.mode_changes.push_back((seq + 1, mode));
+                    }
+                }
+            }
             RxEvent::Frame(f) => self.on_frame(ch, f),
             RxEvent::BasUncorrectable
             | RxEvent::Crc { .. }
@@ -146,31 +171,64 @@ impl Link {
         }
     }
 
-    /// Demultiplexes received frames with the far end's current mode.
-    ///
-    /// TODO: a mode command applies from the sub-multiframe
-    /// after the one that carried it. The H.221 receiver reports the BAS
-    /// code before it releases frames it held back for multiframe
-    /// numbering, so here a new mode can apply up to 6 frames early. A
-    /// frame sequence number from the receiver would make this exact.
+    /// Demultiplexes received frames with the far end's mode for each
+    /// frame. A mode command takes effect at the start of the
+    /// sub-multiframe after the one that carried it (H.242), which the
+    /// receiver's frame sequence numbers pin down exactly, even for frames
+    /// it held back for multiframe numbering.
     fn on_frame(&mut self, ch: usize, f: h221::RxFrame) {
-        let mode = self.control.rx_mode();
-        if mode.channels <= 1 {
-            self.aligner_mode = None;
-            if ch == 0 {
-                self.demux(mode, &[f.data]);
+        if ch == 0 {
+            while let Some(&(seq, m)) = self.mode_changes.front() {
+                if seq > f.seq {
+                    break;
+                }
+                self.frame_mode = m;
+                self.mode_changes.pop_front();
             }
-            return;
-        }
-        if self.aligner_mode != Some(mode) {
-            self.aligner = Aligner::new(usize::from(mode.channels));
-            self.aligner_mode = Some(mode);
-        }
-        if ch < self.aligner.channels() {
+            if self.mode_changes.is_empty() {
+                // Changes without a BAS code (a reset after lost
+                // alignment) apply at once.
+                self.frame_mode = self.control.rx_mode();
+            }
+            let mode = self.frame_mode;
+            if mode.channels <= 1 {
+                if self.aligning {
+                    self.aligning = false;
+                    self.aligner = Aligner::new(self.io.len());
+                    self.aligned_modes.clear();
+                }
+                self.demux(mode, &[f.data]);
+                return;
+            }
+            if self.aligner.channels() != usize::from(mode.channels) {
+                self.aligner = Aligner::new(usize::from(mode.channels));
+                self.aligned_modes.clear();
+            }
+            self.aligning = true;
+            if self.aligner.push(0, &f) {
+                if let Some(key) = frame_key(&f) {
+                    self.aligned_modes.push_back((key, mode));
+                }
+            }
+        } else if ch < self.aligner.channels() {
             self.aligner.push(ch, &f);
+            if !self.aligning {
+                // Only the initial channel is in use: keep the others'
+                // recent frames ready for when the rate goes up.
+                self.aligner.trim(32);
+            }
         }
-        while let Some(set) = self.aligner.pop() {
-            self.demux(mode, &set);
+        while let Some((key, set)) = self.aligner.pop_keyed() {
+            let mode = loop {
+                match self.aligned_modes.pop_front() {
+                    Some((k, m)) if k == key => break Some(m),
+                    Some(_) => continue,
+                    None => break None,
+                }
+            };
+            if let Some(mode) = mode {
+                self.demux(mode, &set);
+            }
         }
     }
 

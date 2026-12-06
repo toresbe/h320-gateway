@@ -67,6 +67,13 @@ impl Encoder {
         self.data.len()
     }
 
+    /// Drops queued video that has not been framed yet, keeping the
+    /// framing phase so the far end's decoder stays locked. For when the
+    /// queue has fallen too far behind; ask for a fast update after it.
+    pub fn discard_pending(&mut self) {
+        self.data.clear();
+    }
+
     /// Appends MBA stuffing (`0000 0001 111`, H.261 4.2.3) so the queued
     /// video fills whole frames and goes out now instead of waiting for
     /// the next picture. Returns how many stuffing codes were added.

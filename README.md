@@ -16,9 +16,43 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend, network-side DSS1 (Q.931) call control with 2B session association, Tokio driver | Working against the mock; mISDN backend untested on hardware |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test tool | Working, tested against Asterisk 22 in the Docker rig (`rig/`) |
+| `gateway` | The `h320-gateway` program: call controller, audio bridge (H.221 audio modes to PCMA/G.722), video bridge (H.261 BCH framing to RFC 4587), fast update between H.230 and RTCP/SIP INFO, a simulated Vision 600 and a SIP echo peer | Full calls work end to end without hardware, at 64K and 128K, both directions, in `cargo test` and through Asterisk's echo test |
 
 Everything above the ISDN backend is pure Rust with no hardware
 dependency, and is tested against a simulated terminal.
+
+## Running the gateway
+
+```sh
+cargo build --release -p gateway
+# On the miniVigor (mISDN device 0, or its name), registering as 100:
+target/release/h320-gateway --isdn misdn:0 --user 100 --password gw100 \
+    --proxy ASTERISK_IP:5060 --local-ip THIS_HOST_IP
+```
+
+Calls from the Vision go to the number it dials (or `--dial-target`).
+Calls to the gateway's SIP user ring the Vision (`--terminal-number` sets
+the called number in the SETUP). `--channels 1` limits calls to 64K.
+`--isdn sim` replaces the ISDN port with a simulated Vision 600 that
+places one call and checks what comes back; see `rig/run-gateway-test.sh`.
+
+How it fits together (`crates/gateway`):
+
+- The ISDN side is clocked by the line: one H.221 frame goes out for
+  every 80 octets received on the initial B-channel. In NT mode the
+  miniVigor generates the S0 clock, so this never drifts against the
+  hardware.
+- Audio passes through untouched where the codecs line up (A-law 56k to
+  PCMA, G.722 at 48/56k to G.722) and is transcoded through linear PCM
+  otherwise (always for G.728).
+- Video is never decoded: H.261 is moved between the BCH-framed H.221
+  video channel and RFC 4587 RTP. A video transcoder for SIP far ends
+  without H.261 (Asterisk does not transcode video) fits in as another
+  `gateway::video::VideoPipeline`, which also decides whether fast update
+  requests are passed on or answered by its own encoder.
+- Fast update: an H.230 VCU from the Vision goes out as RTCP FIR/PLI
+  (`--fast-update info|both` for SIP INFO). RTCP FIR/PLI and SIP INFO
+  `picture_fast_update` from SIP become a VCU to the Vision.
 
 ## Platform note
 
@@ -73,6 +107,20 @@ prints the first octets and rate of each B-channel.
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
 
+The `gateway` crate's known gaps:
+
+- `oxideav-g728` 0.0.8 shifts an `i16` by 16 or more in its postfilter
+  (`annex_g_pitch.rs`, `ptap >> nrs`) when the pitch correlation is tiny.
+  Debug builds panic, release builds compute a wrong pitch tap for that
+  vector. The workspace turns off overflow checks for that crate in debug
+  builds until upstream fixes it (should become `0` for `nrs >= 16`).
+- Asterisk answers H.261 without fmtp, which RFC 4587 reads as QCIF only,
+  so the gateway offers the Vision QCIF only on calls through Asterisk.
+- One call at a time (a 128K call takes both B-channels).
+- Resampling between 8 and 16 kHz (for G.722 against PCMA, or G.728
+  against G.722) is linear interpolation and pair averaging.
+- Re-INVITEs that move media or change codecs are logged, not followed.
+
 ## Development
 
 To watch a simulated Vision 600 call the gateway, go from 1B to 2B and
@@ -83,7 +131,8 @@ cargo run -p h242 --example trace
 ```
 
 ```sh
-cargo test --all
+cargo test --all       # includes four full simulated calls (tests/e2e.rs)
 cargo clippy --all-targets -- -D warnings
-rig/run-test.sh   # SIP call through Asterisk in Docker; see rig/README.md
+rig/run-test.sh            # SIP call through Asterisk in Docker; see rig/README.md
+rig/run-gateway-test.sh    # the gateway with a simulated Vision calling Asterisk's echo test
 ```

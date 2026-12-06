@@ -63,3 +63,24 @@ services:
       --user 200 --password peer200 --proxy 172.30.0.10:5060
       --local-ip 172.30.0.21 --answer
       --duration ${CALL_SECS:-10} --expect-media
+
+  # The real gateway, with a simulated Vision 600 on a mock ISDN line in
+  # the same process: registers as 100 and dials ${SIM_DIAL} (600, the
+  # echo test, by default). See run-gateway-test.sh.
+  h320gw:
+    build:
+      context: ..
+      dockerfile: rig/${GATEWAY_DOCKERFILE:-gateway.Dockerfile}
+    image: h320-gateway/gateway:dev
+    depends_on: [asterisk]
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      rig:
+        ipv4_address: 172.30.0.22
+    profiles: [gateway]
+    command: >-
+      --isdn sim --user 100 --password gw100 --proxy 172.30.0.10:5060
+      --local-ip 172.30.0.22 --sim-dial ${SIM_DIAL:-600}
+      --channels ${CHANNELS:-2} --sim-secs ${CALL_SECS:-10}
+      --fast-update ${FAST_UPDATE:-rtcp} --expect-fast-update ${GATEWAY_ARGS:-}

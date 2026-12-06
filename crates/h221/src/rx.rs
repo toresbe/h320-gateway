@@ -27,6 +27,11 @@ const BAS_MAX_FAW_ERRORS: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RxFrame {
     pub data: Frame,
+    /// Position in line order: frames since the receiver started,
+    /// counting every frame processed while frame aligned. Frames held
+    /// back for multiframe numbering keep their own position, so this
+    /// orders frames against [`RxEvent::Bas`] codes.
+    pub seq: u64,
     /// Position within the multiframe, once multiframe aligned.
     pub index: Option<u8>,
     /// Multiframe number N1..N4, once multiframe aligned.
@@ -43,10 +48,13 @@ pub enum RxEvent {
     /// The multiframe bits of a completed multiframe.
     Multiframe(MultiframeInfo),
     Frame(RxFrame),
-    /// A BAS code, after error correction.
+    /// A BAS code, after error correction. `seq` is the [`RxFrame::seq`]
+    /// of the odd frame that completed it: a mode command takes effect
+    /// from frame `seq + 1`, the start of the next sub-multiframe.
     Bas {
         code: BasCode,
         corrected: u8,
+        seq: u64,
     },
     /// A BAS code with more errors than can be corrected.
     BasUncorrectable,
@@ -82,7 +90,9 @@ pub struct Receiver {
     mf_since_candidate: u8,
     maw_misses: u8,
     collector: MultiframeCollector,
-    pending: Vec<Frame>,
+    pending: Vec<(u64, Frame)>,
+    /// Sequence number of the frame being processed.
+    seq: u64,
     events: VecDeque<RxEvent>,
 }
 
@@ -108,6 +118,7 @@ impl Receiver {
             maw_misses: 0,
             collector: MultiframeCollector::default(),
             pending: Vec::new(),
+            seq: 0,
             events: VecDeque::new(),
         }
     }
@@ -201,6 +212,7 @@ impl Receiver {
     }
 
     fn on_frame(&mut self, frame: Frame) {
+        self.seq += 1;
         let State::Aligned {
             next_even,
             faw_misses,
@@ -257,7 +269,11 @@ impl Receiver {
                     check |= u8::from(sc_bit(frame, 9 + k)) << (7 - pi);
                 }
                 self.events.push_back(match bas::decode(code, check) {
-                    BasDecode::Ok { code, corrected } => RxEvent::Bas { code, corrected },
+                    BasDecode::Ok { code, corrected } => RxEvent::Bas {
+                        code,
+                        corrected,
+                        seq: self.seq,
+                    },
                     BasDecode::Uncorrectable => RxEvent::BasUncorrectable,
                 });
             }
@@ -286,6 +302,7 @@ impl Receiver {
             None => {
                 self.events.push_back(RxEvent::Frame(RxFrame {
                     data: *frame,
+                    seq: self.seq,
                     index: None,
                     mf_number: None,
                 }));
@@ -328,6 +345,7 @@ impl Receiver {
                             self.lose_multiframe_alignment();
                             self.events.push_back(RxEvent::Frame(RxFrame {
                                 data: *frame,
+                                seq: self.seq,
                                 index: None,
                                 mf_number: None,
                             }));
@@ -336,9 +354,9 @@ impl Receiver {
                     }
                 }
                 match index {
-                    0..=5 => self.pending.push(*frame),
+                    0..=5 => self.pending.push((self.seq, *frame)),
                     6 => {
-                        self.pending.push(*frame);
+                        self.pending.push((self.seq, *frame));
                         let number = self.collector.number();
                         self.flush_pending(Some(number));
                     }
@@ -346,6 +364,7 @@ impl Receiver {
                         let number = self.collector.number();
                         self.events.push_back(RxEvent::Frame(RxFrame {
                             data: *frame,
+                            seq: self.seq,
                             index: Some(index),
                             mf_number: Some(number),
                         }));
@@ -361,9 +380,10 @@ impl Receiver {
 
     /// Emits frames held back until their multiframe number was known.
     fn flush_pending(&mut self, number: Option<u8>) {
-        for (i, data) in self.pending.drain(..).enumerate() {
+        for (i, (seq, data)) in self.pending.drain(..).enumerate() {
             self.events.push_back(RxEvent::Frame(RxFrame {
                 data,
+                seq,
                 index: number.map(|_| i as u8),
                 mf_number: number,
             }));
