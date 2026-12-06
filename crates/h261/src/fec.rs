@@ -12,9 +12,9 @@
 //! Eight frames make a multiframe. Their framing bits S1..S8 spell the
 //! alignment pattern `00011011`.
 //!
-//! SPEC-CHECK: the framing pattern `00011011`, the bit order above, and fill
-//! frames carrying 492 ones are from memory of H.261 (03/93) 5.4 and match
-//! common open-source decoders, but have not been checked against the text.
+//! All of the above is checked against H.261 (03/93) 5.4.3 and figure 13.
+//! RFC 4587 4.1 requires the RTP stream to carry H.261 without this framing,
+//! so the gateway strips it on the way to RTP and adds it on the way back.
 
 use crate::bch::{self, K, N};
 use crate::bits::BitBuf;
@@ -25,8 +25,15 @@ pub const FRAME_BITS: usize = 512;
 pub const DATA_BITS: usize = 492;
 /// Frames in one multiframe.
 pub const MULTIFRAME: usize = 8;
+/// Frames whose framing bits must match before lock (three multiframes).
+pub const LOCK_FRAMES: usize = 3 * MULTIFRAME;
 /// Framing bits S1..S8, S1 in bit 7.
 pub const FRAMING_PATTERN: u8 = 0b0001_1011;
+
+/// MBA stuffing codeword, H.261 table 1.
+pub const MBA_STUFFING: u32 = 0b000_0000_1111;
+/// Length of [`MBA_STUFFING`].
+pub const MBA_STUFFING_BITS: usize = 11;
 
 fn framing_bit(k: usize) -> bool {
     (FRAMING_PATTERN >> (MULTIFRAME - 1 - k % MULTIFRAME)) & 1 == 1
@@ -58,6 +65,25 @@ impl Encoder {
     /// Video bits queued but not yet framed.
     pub fn pending(&self) -> usize {
         self.data.len()
+    }
+
+    /// Appends MBA stuffing (`0000 0001 111`, H.261 4.2.3) so the queued
+    /// video fills whole frames and goes out now instead of waiting for
+    /// the next picture. Returns how many stuffing codes were added.
+    ///
+    /// Only call this when the queued video ends on a macroblock boundary,
+    /// such as after a complete RFC 4587 packet. It can add up to about
+    /// 5400 bits (about 2700 on average); H.261 annex D asks for stuffing
+    /// plus fill under 10%, so use it once per picture at most.
+    pub fn pad_with_stuffing(&mut self) -> usize {
+        let mut k = 0;
+        while (self.data.len() + MBA_STUFFING_BITS * k) % DATA_BITS != 0 {
+            k += 1;
+        }
+        for _ in 0..k {
+            self.data.push_bits(MBA_STUFFING, MBA_STUFFING_BITS as u32);
+        }
+        k
     }
 
     /// Builds the next 512-bit frame: video if 492 bits are queued,
@@ -111,7 +137,7 @@ pub struct DecoderConfig {
     /// Consecutive bad frames (wrong framing bit, or uncorrectable) before
     /// lock is dropped.
     ///
-    /// SPEC-CHECK: H.261 does not seem to fix this number; 4 is a guess.
+    /// H.261 gives no rule for losing lock, so this is our choice.
     pub loss_threshold: usize,
 }
 
@@ -129,9 +155,11 @@ impl Default for DecoderConfig {
 /// Feed line bits with [`Decoder::push`] and read the video bitstream from
 /// [`Decoder::output`]. Fill frames are dropped.
 ///
-/// To lock, the decoder needs one multiframe (4096 bits) whose eight framing
-/// bits form a rotation of the alignment pattern and whose eight codewords
-/// all check without errors. A random false lock is around 1 in 2^149.
+/// To lock, the decoder needs three consecutive framing sequences (24
+/// framing bits, 12288 line bits) in the right phase, as H.261 5.4.4 asks.
+/// Parity is not required for lock, so lock is found on a noisy line too.
+/// H.261 asks for relock within 34000 bits of a phase change; with the
+/// default loss threshold this decoder needs at most about 14400.
 #[derive(Debug)]
 pub struct Decoder {
     config: DecoderConfig,
@@ -190,7 +218,7 @@ impl Decoder {
         loop {
             match self.locked {
                 None => {
-                    if self.input.len() < FRAME_BITS * MULTIFRAME {
+                    if self.input.len() < FRAME_BITS * LOCK_FRAMES {
                         return;
                     }
                     if let Some(phase) = self.check_alignment() {
@@ -214,17 +242,13 @@ impl Decoder {
     /// If the input starts on a frame boundary, returns the multiframe
     /// position of the first frame.
     fn check_alignment(&self) -> Option<usize> {
-        let mut seen = 0u8;
-        for f in 0..MULTIFRAME {
-            seen = (seen << 1) | u8::from(self.input.get(f * FRAME_BITS)?);
-        }
-        let phase = (0..MULTIFRAME).find(|&p| seen == FRAMING_PATTERN.rotate_left(p as u32))?;
-        for f in 0..MULTIFRAME {
-            if !bch::is_valid(&self.codeword_at(f * FRAME_BITS + 1)) {
-                return None;
-            }
-        }
-        Some(phase)
+        let first = (0..MULTIFRAME).try_fold(0u8, |acc, f| {
+            Some((acc << 1) | u8::from(self.input.get(f * FRAME_BITS)?))
+        })?;
+        let phase = (0..MULTIFRAME).find(|&p| first == FRAMING_PATTERN.rotate_left(p as u32))?;
+        (0..LOCK_FRAMES)
+            .all(|f| self.input.get(f * FRAME_BITS) == Some(framing_bit(phase + f)))
+            .then_some(phase)
     }
 
     fn codeword_at(&self, start: usize) -> [bool; N] {
@@ -288,6 +312,15 @@ mod tests {
     }
 
     #[test]
+    fn stuffing_fills_whole_frames() {
+        let mut enc = Encoder::new();
+        enc.push_data(&mut pattern_bits(1000, 4));
+        let k = enc.pad_with_stuffing();
+        assert!(k > 0);
+        assert_eq!(enc.pending() % DATA_BITS, 0);
+    }
+
+    #[test]
     fn framing_bits_spell_pattern() {
         let mut enc = Encoder::new();
         let bits: Vec<bool> = (0..8).map(|_| enc.next_frame().get(0).unwrap()).collect();
@@ -333,7 +366,7 @@ mod tests {
     fn relocks_after_slip() {
         let mut enc = Encoder::new();
         enc.push_data(&mut pattern_bits(DATA_BITS * 100, 3));
-        let mut line = enc.pull(FRAME_BITS * 20);
+        let mut line = enc.pull(FRAME_BITS * 30);
         let mut dec = Decoder::default();
         dec.push(&mut line);
         assert!(dec.is_locked());
@@ -344,5 +377,6 @@ mod tests {
         let ev = dec.take_events();
         assert!(ev.contains(&FecEvent::LostLock));
         assert_eq!(ev.last(), Some(&FecEvent::Locked));
+        // H.261 5.4.4: relock within 34000 bits; this test gave it 20480.
     }
 }

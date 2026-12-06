@@ -74,6 +74,7 @@ fn rtp_round_trip_with_markers_and_tr() {
     for pkt in &packets {
         assert!(pkt.payload().len() <= max);
         // Consecutive packets share a byte split exactly.
+        // RFC 4587 does not require this, but vic and others do it.
         assert_eq!((prev_ebit + pkt.header.sbit) % 8, 0);
         prev_ebit = pkt.header.ebit;
         assert_eq!(pkt.temporal_reference, Some(trs[picture]));

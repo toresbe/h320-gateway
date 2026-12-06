@@ -18,9 +18,10 @@
 //! The packetizer cuts at start codes, so most packets begin with a GOB or
 //! picture header and carry zeros in GOBN, MBAP, QUANT, HMVD and VMVD.
 //!
-//! Limitation: a GOB too large for one packet should be split at a
-//! macroblock boundary, with MBAP, QUANT and the motion vector predictors
-//! filled in (RFC 4587 section 4.2). That needs a macroblock-layer parser,
+//! Limitation: RFC 4587 3.2 says packets "must start and end on an MB
+//! boundary", so a GOB too large for one packet must be split between
+//! macroblocks, with MBAP, QUANT and the motion vector predictors filled in
+//! (section 4.2). This is the one place this crate breaks the RFC. That needs a macroblock-layer parser,
 //! which this crate does not have yet. Oversized GOBs are split at byte
 //! boundaries with GOBN set and the other fields zero. Decoders that simply
 //! join payloads (such as FFmpeg's) handle this; decoders that use the
@@ -243,10 +244,10 @@ impl Packetizer {
             ebit,
             intra: false,
             motion_vectors: self.motion_vectors,
-            // SPEC-CHECK: RFC 4587 says GOBN, MBAP, QUANT, HMVD and VMVD
-            // are zero when the packet starts with a GOB header. A
-            // continuation packet should carry real MBAP/QUANT/MVD values;
-            // see the module docs.
+            // RFC 4587 4.1: GOBN, MBAP, QUANT, HMVD and VMVD are 0 when the
+            // packet begins with a GOB header (a PSC counts, since GOB 1's
+            // header follows it in the same packet). Continuation packets
+            // should carry real MBAP/QUANT/MVD values; see the module docs.
             gobn: if starts_with_code { 0 } else { self.unit_gn },
             ..Default::default()
         };
@@ -293,6 +294,11 @@ pub enum DepacketizerEvent {
 }
 
 /// Joins RFC 4587 payloads back into a raw H.261 bitstream.
+///
+/// Every complete packet ends on a macroblock boundary, so after a packet
+/// with the marker bit the caller can call
+/// [`crate::fec::Encoder::pad_with_stuffing`] to push the picture out at
+/// once.
 ///
 /// After packet loss it drops packets until one starts with a GOB or
 /// picture start code, so the H.261 decoder downstream sees a clean
@@ -346,8 +352,8 @@ impl Depacketizer {
         let mut bits = bits.take(total - sbit - ebit);
 
         if self.resyncing {
-            // SPEC-CHECK: a packet that starts mid-GOB could be resumed
-            // using GOBN/MBAP/QUANT/MVD; we wait for a start code instead.
+            // A packet that starts mid-GOB could be resumed using
+            // GOBN/MBAP/QUANT/MVD; we wait for a start code instead.
             if bits.peek_bits(0, START_CODE_BITS) == Some(START_CODE) {
                 self.resyncing = false;
             } else {

@@ -36,13 +36,10 @@ Details that could not yet be checked against the full tables are marked
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
 
-The H.261 code has its own `SPEC-CHECK` marks:
-
-- The framing pattern `00011011`, frame bit order and all-ones fill frames.
-- How many bad frames should drop error-correction lock (4 is a guess).
-- That RFC 4587 header fields are zero when a packet starts at a GOB.
-  Oversized GOBs are split at byte boundaries without MBAP/QUANT/MVD,
-  which needs a macroblock parser to do properly.
+The H.261 code has been checked against H.261 (03/93) clause 5.4 and RFC
+4587, including the BCH test vector in 5.4.3. One known departure: GOBs
+too large for one RTP packet are split at byte boundaries, while RFC 4587
+3.2 requires macroblock boundaries. Fixing that needs a macroblock parser.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.

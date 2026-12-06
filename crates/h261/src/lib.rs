@@ -15,8 +15,7 @@
 //! Bit order: the first bit sent is the most significant bit of a byte,
 //! as in H.221, H.261 and RFC 4587.
 //!
-//! Facts that could not yet be checked against the full ITU-T text are
-//! marked `SPEC-CHECK` in the source.
+//! Sources: ITU-T H.261 (03/93) and RFC 4587.
 
 pub mod bch;
 pub mod bits;

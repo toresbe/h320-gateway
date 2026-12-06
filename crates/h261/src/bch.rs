@@ -224,6 +224,14 @@ mod tests {
         assert_eq!(prod, (1 << 18) | G_LOW);
     }
 
+    /// Test vector from H.261 5.4.3.
+    #[test]
+    fn h261_test_vector() {
+        let mut info = [true; K];
+        info[0] = false;
+        assert_eq!(parity(&info), 0b011011010100011011);
+    }
+
     #[test]
     fn all_zero_and_all_ones_info() {
         let mut cw = [false; N];
