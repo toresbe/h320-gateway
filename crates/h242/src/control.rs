@@ -6,30 +6,38 @@
 //! per sub-multiframe, feeds it received codes and alignment status, and
 //! advances its timers with [`Control::tick`].
 //!
-//! What it does, following ETS 300 143 (the European text of H.242):
+//! What it does, following ITU-T H.242 (03/2009):
 //!
-//! - Capability exchange (sequence A). From the start of the call it sends
-//!   its capability set over and over: the marker (111)[24] then the
-//!   capability codes. Once it holds the far end's set, has frame and
-//!   multiframe alignment, and sees the far end's A bit at 0, it sends one
-//!   more complete set, then a marker and the mode commands. If the far end
-//!   later restarts its own exchange, it answers with one set.
+//! - Initialisation (§9.1.1): the call starts in mode 0F, repeating the
+//!   commands [1B][A-law] for 440 ms, then starts sequence A.
+//! - Capability exchange (sequence A, §8.1). It sends its capability set
+//!   over and over: the marker (111)[24] then the capability codes. Once it
+//!   holds the far end's complete set, has frame and multiframe alignment,
+//!   and sees the far end's A bit at 0, it finishes one more complete set,
+//!   then sends a marker and the mode commands. When the far end starts a
+//!   new sequence A later in the call, it answers with its own set. If T1
+//!   runs out, it ends the sequence with a command and starts again.
 //! - Mode switching (sequence B). It picks the transmit mode from both
 //!   capability sets and [`Preferences`] and sends the commands. A mode
 //!   takes effect at the start of the sub-multiframe after the one carrying
 //!   the command. Switches wait while the far end's A bit is 1.
-//! - Additional channels (1B to 2B). The calling terminal asks for a second
-//!   B-channel ([`Event::RequestChannel`]) when both sets allow it. The new
-//!   channel carries FAS and BAS with its channel number until both ends
-//!   are aligned on it; then the transfer rate command moves the call to 2B.
+//! - Additional channels (1B to 2B, §9.1.2). The calling terminal asks for
+//!   a second B-channel ([`Event::RequestChannel`]) when both sets allow
+//!   it. The new channel carries only FAS and BAS, its BAS giving the
+//!   channel number (H.221 Table A.5). Once the far end's A bit on it is 0,
+//!   the transfer rate command moves the call to 2B.
 //! - H.230 control and indication: sent with [`Control::send_ci`], reported
 //!   as [`Event::ControlIndication`].
-//! - Timers T1 (capability exchange, 10 s), T2 (additional channel, 10 s)
-//!   and T3 (loss of alignment, 1 s), with recoveries R0 (redo the
-//!   capability exchange) and R2 (drop the faulty additional channel).
+//! - Timers T1 (capability exchange, 10 s), Ta (additional channel, 10 s)
+//!   and T3 (loss of alignment, 1 s). When T3 runs out it redoes the
+//!   capability exchange (initial channel) or drops the channel
+//!   (additional channel).
+//! - Mode 0 forcing by the far end needs no special code: its reduced
+//!   capability set makes [`select_mode`] pick framed G.711 on one channel.
 //!
 //! Not implemented: unframed mode 0U (outcome A-II only reports a fault),
-//! mode 0 forcing, data channels (LSD/HSD/MLP), encryption and BONDING.
+//! sending mode 0 forcing, data channels (LSD/HSD/MLP), encryption, H.263
+//! and BONDING.
 
 use std::collections::VecDeque;
 
@@ -41,20 +49,18 @@ use crate::h230::ControlIndication;
 use crate::mode::{select_mode, Mode, Preferences};
 use crate::parse::{BasItem, BasParser};
 
-/// Capability exchange timer (ETS 300 143 §6.1.1).
+/// Capability exchange timer (H.242 §8.1, at least 10 s).
 pub const T1_MS: u32 = 10_000;
-/// Additional channel synchronisation timer (§7.1.2).
-pub const T2_MS: u32 = 10_000;
-/// Loss of alignment timer (§8.4).
+/// Additional channel synchronisation timer (§9.1.2, at least 10 s).
+pub const TA_MS: u32 = 10_000;
+/// Loss of alignment timer (at least 1 s).
 pub const T3_MS: u32 = 1_000;
+/// How long the initial [1B][A-law] commands are repeated (450 ± 50 ms).
+pub const INIT_COMMANDS_MS: u32 = 440;
 /// Times T1 is restarted before the exchange is declared failed.
-/// SPEC-CHECK: the ETS only says restarts must not go on forever.
+/// H.242 lets outcome III restart forever; this crate reports a fault after
+/// this many restarts but keeps trying.
 const MAX_T1_RESTARTS: u8 = 3;
-/// A capability set received this long after our last one makes us answer
-/// with a set of our own (the far end is redoing its exchange).
-/// SPEC-CHECK: H.242 has no such window; it keeps two terminals that
-/// both answer from looping.
-const ANSWER_WINDOW_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -124,7 +130,7 @@ pub enum Fault {
     NoFraming,
     /// T1 ran out too many times.
     CapabilityExchangeFailed,
-    /// An additional channel did not synchronise within T2.
+    /// An additional channel did not synchronise within Ta.
     ChannelTimeout(usize),
     /// Alignment on a channel stayed lost for T3.
     AlignmentLost(usize),
@@ -168,6 +174,9 @@ struct CapTx {
     qualifying: u32,
     /// The set being sent started after the exchange became ready.
     set_qualifies: bool,
+    /// T1 ran out: end with a command at the next set boundary, then
+    /// start again.
+    restart: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -192,7 +201,7 @@ struct Chan {
     status: ChannelStatus,
     parser: BasParser,
     tx: TxSched,
-    t2: Option<u32>,
+    ta: Option<u32>,
     t3: Option<u32>,
     number: Option<u8>,
 }
@@ -214,7 +223,13 @@ pub struct Control {
     exchange_done: bool,
     t1: Option<u32>,
     t1_restarts: u8,
-    last_set_sent: Option<u64>,
+    /// Time left of the initial [1B][A-law] repetition.
+    init: Option<u32>,
+    /// The far end has sent capabilities since its last command.
+    remote_in_sequence: bool,
+    /// We started sequence A and have not yet seen the far end's command
+    /// that ends it.
+    awaiting_remote_command: bool,
     events: VecDeque<Event>,
 }
 
@@ -249,11 +264,13 @@ impl Control {
             exchange_done: false,
             t1: None,
             t1_restarts: 0,
-            last_set_sent: None,
+            init: Some(INIT_COMMANDS_MS),
+            remote_in_sequence: false,
+            awaiting_remote_command: false,
             events: VecDeque::new(),
         };
         c.chans[0].connected = true;
-        c.start_exchange();
+        c.chans[0].tx.idle = vec![codes::rate(1), Mode::INITIAL.audio.command()];
         c
     }
 
@@ -298,11 +315,14 @@ impl Control {
     /// Advances the timers by `ms` milliseconds.
     pub fn tick(&mut self, ms: u32) {
         self.now += u64::from(ms);
+        if expire(&mut self.init, ms) {
+            self.start_exchange();
+        }
         if expire(&mut self.t1, ms) {
             self.on_t1();
         }
         for ch in 0..self.chans.len() {
-            if expire(&mut self.chans[ch].t2, ms) {
+            if expire(&mut self.chans[ch].ta, ms) {
                 self.events
                     .push_back(Event::Fault(Fault::ChannelTimeout(ch)));
                 self.drop_channel(ch);
@@ -311,7 +331,9 @@ impl Control {
                 self.events
                     .push_back(Event::Fault(Fault::AlignmentLost(ch)));
                 if ch == 0 {
-                    // R0: redo the capability exchange.
+                    // H.242 §10.1.1 asks for mode 0 forcing and then a
+                    // new initialisation. TODO: mode 0 forcing; for now
+                    // only the capability exchange is redone.
                     self.start_exchange();
                 } else {
                     // R2: drop the faulty connection.
@@ -352,7 +374,7 @@ impl Control {
             }
         } else if !c.in_use && st.aligned() && !st.remote_alarm {
             c.in_use = true;
-            c.t2 = None;
+            c.ta = None;
             let m = self.select_now();
             self.apply_mode(m);
         }
@@ -391,11 +413,12 @@ impl Control {
     pub fn channel_connected(&mut self, ch: usize) {
         let mut c = Chan {
             connected: true,
-            t2: Some(T2_MS),
+            ta: Some(TA_MS),
             ..Chan::default()
         };
-        // H.221 Table A.5: an additional channel names itself in its BAS.
-        // SPEC-CHECK: whether it should send anything else once in use.
+        // H.221 §2.7.1: an additional channel's BAS carries only its channel
+        // number (Table A.5), before and after it is in use. (TIX is for
+        // MCUs.)
         c.tx.idle = vec![codes::channel_number(ch as u8 + 1)];
         self.chans[ch] = c;
     }
@@ -477,7 +500,12 @@ impl Control {
 
     fn cap_codes(&self) -> Vec<BasCode> {
         let mut v = vec![CAP_MARK];
-        v.extend(self.cfg.caps.to_codes());
+        let mbe_ok = self.remote_caps.as_ref().is_some_and(|c| c.mbe_cap);
+        if mbe_ok {
+            v.extend(self.cfg.caps.to_codes());
+        } else {
+            v.extend(self.cfg.caps.without_mbe().to_codes());
+        }
         v
     }
 
@@ -488,7 +516,9 @@ impl Control {
             pos: 0,
             qualifying: 0,
             set_qualifies: false,
+            restart: false,
         });
+        self.awaiting_remote_command = true;
     }
 
     fn start_exchange(&mut self) {
@@ -508,7 +538,7 @@ impl Control {
             return c;
         }
         let fresh_codes = self.cap_codes();
-        let now = self.now;
+        let restart_cmd = self.tx_mode.audio.command();
         let mut finish = false;
         if let Some(cap) = &mut self.chans[ch].tx.cap {
             if cap.pos == cap.codes.len() {
@@ -516,9 +546,18 @@ impl Control {
                 if cap.set_qualifies {
                     cap.qualifying += 1;
                 }
-                self.last_set_sent = Some(now);
             }
             if cap.pos == 0 {
+                if cap.restart {
+                    // §8.1.3.1: end the timed-out sequence with a command,
+                    // then start a new one.
+                    cap.restart = false;
+                    cap.qualifying = 0;
+                    cap.set_qualifies = false;
+                    let tx = &mut self.chans[ch].tx;
+                    tx.group.extend([CAP_MARK, restart_cmd]);
+                    return tx.group.pop_front().expect("just queued");
+                }
                 if cap.qualifying >= 1 && ready {
                     finish = true;
                 } else {
@@ -544,7 +583,7 @@ impl Control {
             }
         }
         if tx.idle.is_empty() {
-            return self.tx_mode.audio.command();
+            tx.idle = self.target.commands();
         }
         let c = tx.idle[tx.idle_pos % tx.idle.len()];
         tx.idle_pos = (tx.idle_pos + 1) % tx.idle.len();
@@ -624,9 +663,11 @@ impl Control {
         if self.t1_restarts > MAX_T1_RESTARTS {
             self.events
                 .push_back(Event::Fault(Fault::CapabilityExchangeFailed));
-        } else {
-            self.t1 = Some(T1_MS);
         }
+        if let Some(cap) = &mut self.chans[0].tx.cap {
+            cap.restart = true;
+        }
+        self.t1 = Some(T1_MS);
     }
 
     fn rx_item(&mut self, item: BasItem) {
@@ -639,12 +680,32 @@ impl Control {
                 }
                 self.collecting = Some(Vec::new());
             }
+            i if i.is_capability() && !self.remote_in_sequence => {
+                // The far end starts a sequence A.
+                self.remote_in_sequence = true;
+                if self.exchange_done
+                    && !self.awaiting_remote_command
+                    && self.chans[0].tx.cap.is_none()
+                {
+                    // §8.1.3.1: after the end of sequence A, answer a
+                    // capability set with our own.
+                    self.start_cap_tx();
+                }
+                if let Some(c) = &mut self.collecting {
+                    c.push(i);
+                }
+            }
             i if i.is_capability() => {
                 if let Some(c) = &mut self.collecting {
                     c.push(i);
                 }
             }
             BasItem::Command(code) => {
+                if self.remote_in_sequence {
+                    // The far end's sequence A is over.
+                    self.remote_in_sequence = false;
+                    self.awaiting_remote_command = false;
+                }
                 if let Some(items) = self.collecting.take() {
                     // A set should end with a marker before the command.
                     // Accept it anyway rather than lose the capabilities.
@@ -673,16 +734,7 @@ impl Control {
             self.remote_caps = Some(caps.clone());
             self.events.push_back(Event::RemoteCapabilities(caps));
         }
-        if !self.exchange_done {
-            return;
-        }
-        let recently_sent = self
-            .last_set_sent
-            .is_some_and(|t| self.now.saturating_sub(t) <= ANSWER_WINDOW_MS);
-        if self.chans[0].tx.cap.is_none() && !recently_sent {
-            // The far end is redoing its exchange: answer with our set.
-            self.start_cap_tx();
-        } else if changed {
+        if self.exchange_done && changed {
             let m = self.select_now();
             self.apply_mode(m);
             self.maybe_request_channels();

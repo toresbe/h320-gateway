@@ -148,7 +148,7 @@ impl Link {
 
     /// Demultiplexes received frames with the far end's current mode.
     ///
-    /// SPEC-CHECK / TODO: a mode command applies from the sub-multiframe
+    /// TODO: a mode command applies from the sub-multiframe
     /// after the one that carried it. The H.221 receiver reports the BAS
     /// code before it releases frames it held back for multiframe
     /// numbering, so here a new mode can apply up to 6 frames early. A

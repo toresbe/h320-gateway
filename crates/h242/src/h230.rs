@@ -3,11 +3,14 @@
 //! A few C&I signals are plain BAS commands of attribute 010 (freeze
 //! picture, fast update and the loopbacks). The rest are sent as two BAS
 //! codes: the escape (111)[17], then the code from Table 1/H.230 in the next
-//! sub-multiframe. Values are from H.230 (1990).
+//! sub-multiframe. Values are from H.230 (05/2019) Table 4.
 //!
-//! SPEC-CHECK: later H.230 editions add more signals (some through MBE, such
-//! as fast update of single GOBs). They decode here as
-//! [`ControlIndication::Other`].
+//! Only the signals a point-to-point videophone call needs are named; the
+//! rest (mostly H.243 multipoint) decode as [`ControlIndication::Other`].
+//! TODO: the MBE video messages (videoFastUpdateGOB/MB, §3.1.17-18).
+//!
+//! H.230 §4: a terminal with video must obey fast update, freeze picture,
+//! MCS/MCN and the digital and video loopbacks.
 
 use h221::BasCode;
 
@@ -57,6 +60,10 @@ pub enum ControlIndication {
     /// Multipoint command symmetrical data transmission, and its negation.
     Mcs,
     Mcn,
+    /// Multipoint mode symmetrize: encode video as the far end does, and
+    /// its cancel.
+    Mms,
+    CancelMms,
     /// Any other escaped C&I code.
     Other(u8),
 }
@@ -96,6 +103,8 @@ const ESCAPED: &[(Ci, u8, u8)] = &[
     (Ci::CancelMiv, 0b001, 19),
     (Ci::Mcs, 0b001, 20),
     (Ci::Mcn, 0b001, 21),
+    (Ci::Mms, 0b001, 28),
+    (Ci::CancelMms, 0b001, 29),
 ];
 
 impl ControlIndication {

@@ -108,11 +108,20 @@ impl Mode {
             VideoMode::Off => VIDEO_OFF,
             VideoMode::H261 => VIDEO_H261,
         };
-        if self.channels >= from.channels {
+        let mut v = if self.channels >= from.channels {
             vec![rate_cmd, audio, video]
         } else {
             vec![video, audio, rate_cmd]
+        };
+        if from.video != VideoMode::Off && self.video == VideoMode::Off {
+            // H.242 §15 b): video-off is preceded by freeze-picture.
+            let at = v
+                .iter()
+                .position(|&c| c == VIDEO_OFF)
+                .expect("video command present");
+            v.insert(at, VCF);
         }
+        v
     }
 
     /// The commands that describe this mode, for repeating while idle.
@@ -272,6 +281,6 @@ mod tests {
         assert_eq!(m, target);
         assert!(!m.apply(VCU));
         assert_eq!(target.commands_from(&target)[0], rate(2));
-        assert_eq!(Mode::INITIAL.commands_from(&target)[0], VIDEO_OFF);
+        assert_eq!(Mode::INITIAL.commands_from(&target)[..2], [VCF, VIDEO_OFF]);
     }
 }

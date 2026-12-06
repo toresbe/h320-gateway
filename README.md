@@ -36,17 +36,17 @@ Details that could not yet be checked against the full tables are marked
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
 
-The H.242 code takes its BAS values from ITU-T H.221 (03/2009) Annex A, and
-its procedures from ETSI ETS 300 143 (the European text of H.242) and H.230
-(1990), until the current H.242 and H.230 texts are at hand. Its
-`SPEC-CHECK` items:
+The H.242 code has been checked against ITU-T H.221 (03/2009) Annex A,
+H.242 (03/2009) and H.230 (05/2019). Its remaining `SPEC-CHECK` items and
+gaps:
 
-- The H.230 C&I table values, from the 1990 edition.
-- Which G.711 law the G.722 and G.728 capabilities imply (both assumed).
-- What an additional channel sends in its BAS once it is in use (here it
-  keeps sending its channel number, Table A.5).
-- The Vision 600's capability set in `h242::sim::vision600_caps`, a guess.
-- The T1 restart limit and the window for answering a far-end exchange.
+- The Vision 600's capability set in `h242::sim::vision600_caps` is a guess.
+- After T3 runs out on the initial channel, H.242 §10.1.1 asks for mode 0
+  forcing before reinitialising; the crate only redoes the capability
+  exchange.
+- Not implemented: unframed mode 0U, sending mode 0 forcing, data
+  channels, encryption, H.263/H.264 capability messages and the H.230 MBE
+  video messages (fast update of single GOBs or macroblocks).
 
 The H.261 code has been checked against H.261 (03/93) clause 5.4 and RFC
 4587, including the BCH test vector in 5.4.3. One known departure: GOBs

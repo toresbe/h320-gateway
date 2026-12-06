@@ -60,25 +60,35 @@ impl Default for CapabilitySet {
 }
 
 impl CapabilitySet {
-    /// True for the neutral set (nothing beyond G.711 on one channel).
+    /// True for a set with nothing in it, such as {cap-mark, neutral}, which
+    /// H.242 §8.3 uses to restore framing without a capability exchange.
     pub fn is_neutral(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The same set without MBE and non-standard messages, which may only
+    /// be sent to a terminal that declared MBE-cap (H.242 §14).
+    pub fn without_mbe(&self) -> Self {
+        Self {
+            mbe: Vec::new(),
+            non_standard: Vec::new(),
+            ..self.clone()
+        }
     }
 
     /// Whether audio in `mode` may be sent to a terminal with these
     /// capabilities.
     ///
-    /// Per H.221 A.5, G.722-64 means G.722 mode 1 (unframed, so of no use
-    /// here) and G.711; G.722-48 means G.722 modes 1 to 3 and G.711; G.728
-    /// includes G.711. SPEC-CHECK: A.5 does not say which G.711 law those
-    /// imply; this assumes both.
+    /// G.711 is mandatory, so both laws are assumed unless the set names
+    /// just one, which asks for that law only (H.242 §5.1, Appendix VII).
+    /// G.722-64 means G.722 mode 1 (unframed, so of no use here); G.722-48
+    /// means modes 1 to 3 (H.221 A.5).
     pub fn supports_audio(&self, mode: AudioMode) -> bool {
         let a = &self.audio;
-        let any_wide = a.g722_64 || a.g722_48 || a.g728;
         match mode {
             AudioMode::Off => true,
-            AudioMode::G711A => a.alaw || any_wide,
-            AudioMode::G711U => a.ulaw || any_wide,
+            AudioMode::G711A => a.alaw || !a.ulaw,
+            AudioMode::G711U => a.ulaw || !a.alaw,
             AudioMode::G722_56 | AudioMode::G722_48 => a.g722_48,
             AudioMode::G728 => a.g728,
         }
@@ -99,10 +109,9 @@ impl CapabilitySet {
                 v.push(code);
             }
         }
-        // 1B is implied by any higher rate and by a set without one.
-        if self.channels >= 2 {
-            v.push(cap_channels(self.channels.min(6)));
-        }
+        // Always sent, so a set that drops back to 1B says so (H.242
+        // Table 52, note 3).
+        v.push(cap_channels(self.channels.clamp(1, 6)));
         if self.restrict {
             v.push(CAP_RESTRICT);
         }
@@ -135,9 +144,6 @@ impl CapabilitySet {
                 }
                 .to_codes(),
             );
-        }
-        if v.is_empty() {
-            v.push(CAP_NEUTRAL);
         }
         v
     }
@@ -249,10 +255,18 @@ mod tests {
     }
 
     #[test]
-    fn empty_set_is_sent_as_neutral() {
-        let caps = CapabilitySet::default();
-        assert_eq!(caps.to_codes(), vec![CAP_NEUTRAL]);
-        assert!(CapabilitySet::from_items(&parse_all(&caps.to_codes())).is_neutral());
+    fn neutral_and_minimal_sets() {
+        assert!(CapabilitySet::from_items(&parse_all(&[CAP_NEUTRAL])).is_neutral());
+        // A set with nothing else still names its transfer rate.
+        assert_eq!(CapabilitySet::default().to_codes(), vec![cap_channels(1)]);
+    }
+
+    #[test]
+    fn one_law_means_only_that_law() {
+        let mut c = CapabilitySet::default();
+        assert!(c.supports_audio(AudioMode::G711A) && c.supports_audio(AudioMode::G711U));
+        c.audio.alaw = true;
+        assert!(c.supports_audio(AudioMode::G711A) && !c.supports_audio(AudioMode::G711U));
     }
 
     #[test]
@@ -266,7 +280,10 @@ mod tests {
                 cif_mpi: Some(3)
             })
         );
-        assert_eq!(caps.to_codes(), vec![CAP_CIF, cap_mpi(1), cap_mpi(3)]);
+        assert_eq!(
+            caps.to_codes(),
+            vec![cap_channels(1), CAP_CIF, cap_mpi(1), cap_mpi(3)]
+        );
         let qcif = CapabilitySet::from_items(&parse_all(&[CAP_QCIF, cap_mpi(2)]));
         assert_eq!(
             qcif.h261,
@@ -280,7 +297,6 @@ mod tests {
     #[test]
     fn wideband_caps_imply_g711() {
         let mut c = CapabilitySet::default();
-        assert!(!c.supports_audio(AudioMode::G711A));
         c.audio.g728 = true;
         assert!(c.supports_audio(AudioMode::G711A));
         assert!(!c.supports_audio(AudioMode::G722_48));

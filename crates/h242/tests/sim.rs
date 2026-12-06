@@ -277,3 +277,55 @@ fn redoes_exchange_after_losing_framing() {
         .contains(&Event::Fault(Fault::AlignmentLost(0))));
     assert!(call.run_until(1500, settled));
 }
+
+#[test]
+fn capability_change_mid_call_is_answered_once() {
+    let mut call = vision_calls_gateway(3);
+    assert!(call.run_until(800, |c| modes_are(c, TWO_B_VIDEO)));
+    let marks_before = |t: &SimTerminal| {
+        sent_bas(t, 0)
+            .iter()
+            .filter(|&&c| c == h242::codes::CAP_MARK)
+            .count()
+    };
+    let (v0, g0) = (marks_before(&call.caller), marks_before(&call.callee));
+    // The gateway gains G.728 mid-call and announces it.
+    call.callee
+        .link
+        .control_mut()
+        .set_capabilities(vision600_caps());
+    call.run(300);
+    assert_eq!(
+        call.caller.link.control().remote_capabilities(),
+        Some(&vision600_caps())
+    );
+    // Each side sent a handful of sets, then stopped: no ping-pong.
+    let (v1, g1) = (marks_before(&call.caller), marks_before(&call.callee));
+    assert!(v1 > v0 && v1 - v0 < 6, "vision sent {} markers", v1 - v0);
+    assert!(g1 > g0 && g1 - g0 < 6, "gateway sent {} markers", g1 - g0);
+    call.run(300);
+    assert_eq!(marks_before(&call.caller), v1);
+    assert_eq!(marks_before(&call.callee), g1);
+    for t in [&call.caller, &call.callee] {
+        check_bas_sequence(&sent_bas(t, 0)).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+    }
+}
+
+#[test]
+fn call_starts_with_initial_commands() {
+    let mut call = vision_calls_gateway(3);
+    call.run(60);
+    let sent = sent_bas(&call.callee, 0);
+    // About 450 ms of [1B][A-law] before the first capability marker.
+    let first_mark = sent
+        .iter()
+        .position(|&c| c == h242::codes::CAP_MARK)
+        .expect("sequence A started within 500 ms");
+    assert!(
+        (20..=25).contains(&first_mark),
+        "first marker at {first_mark}"
+    );
+    assert!(sent[..first_mark]
+        .iter()
+        .all(|&c| c == h242::codes::rate(1) || c == h242::codes::AUDIO_ALAW_0F));
+}

@@ -13,9 +13,9 @@
 //! - [`sim`] is a simulated H.320 terminal and ISDN line for tests.
 //! - [`check`] validates BAS sequences against the H.242 rules.
 //!
-//! Sources: ITU-T H.221 (03/2009) Annex A for BAS values, ETSI ETS 300 143
-//! (H.242) for procedures, and ITU-T H.230 (1990). Details not yet confirmed against the current ITU-T texts are
-//! marked `SPEC-CHECK`.
+//! Sources: ITU-T H.221 (03/2009), H.242 (03/2009) and H.230 (05/2019).
+//! Details that still need a real terminal to confirm are marked
+//! `SPEC-CHECK`.
 
 pub mod caps;
 pub mod check;
