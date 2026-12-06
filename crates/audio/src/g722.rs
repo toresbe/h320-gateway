@@ -25,10 +25,9 @@
 //! multiplexer already masks the octet to the audio positions, so
 //! [`from_64k`] exists mainly for clarity and tests.
 //!
-//! SPEC-CHECK: that the Vision 600 uses the plain G.722 octet layout in
-//! the H.221 audio positions (IH1 in bit 1). H.221 places G.722 audio at
-//! 56 and 48 kbit/s in the low-numbered sub-channels; the mapping of IH1
-//! to bit 1 is assumed, not yet confirmed against a capture.
+//! The layout is confirmed by H.221 (03/2009) figure 5d (bits 1 to 8 are
+//! H H L L L L L L, with the last one or two L positions not audio at 56 and
+//! 48 kbit/s) and G.722 (1988) section 1.4.4 (IH1 is sent first).
 
 /// G.722 mode, by the bit rate given to audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

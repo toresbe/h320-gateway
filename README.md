@@ -11,7 +11,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | Crate | What it does | State |
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
-| `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working, tested by round trip and against spandsp |
+| `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 bit-exact on the ITU Appendix I vectors; G.722 checked against spandsp |
 | `h242` | Capability exchange and mode control | Not started |
 | `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
@@ -36,13 +36,6 @@ Details that could not yet be checked against the full tables are marked
 - Whether N5 = 1 means multiframe numbering is active.
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
-
-Audio (`crates/audio`):
-
-- G.728 codeword bit order and alignment inside the H.221 frame.
-- G.722 octet layout in the H.221 audio positions (IH1 in bit 1).
-- G.728 conformance: upstream reports the ITU vectors bit-exact; run
-  `crates/audio/tests/itu_vectors.rs` with `G728_VECTORS` set to confirm.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.

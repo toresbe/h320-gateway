@@ -1,11 +1,11 @@
 //! G.728 (LD-CELP, 16 kbit/s) and its place in the H.221 frame.
 //!
 //! The codec itself comes from the `oxideav-g728` crate (MIT, pure Rust),
-//! using its Annex G fixed-point coder. Upstream reports it bit-exact
-//! against the ITU-T G.728 Appendix I test vectors; those vectors are not
-//! public, so this crate checks only round-trip behaviour.
-//! SPEC-CHECK: run the ITU vectors through [`Encoder`] and [`Decoder`]
-//! (see `tests/itu_vectors.rs`).
+//! using its Annex G fixed-point coder. Through this wrapper it matches the
+//! ITU-T G.728 (06/2012) Appendix I Annex G vectors bit for bit: all six
+//! encoder cases, all six decoder cases and the postfiltered case 4.
+//! The vectors are ITU copyright and not in the repository; see
+//! `tests/itu_vectors.rs` to rerun them.
 //!
 //! G.728 codes 5 samples (0.625 ms at 8 kHz) into one 10-bit codeword.
 //! In H.320 it takes 2 bits of every octet (bit positions 1 and 2, H.221
@@ -14,13 +14,12 @@
 //! [`H221Packer`] convert between those 2-bit slices and codewords, and
 //! [`decode_frame`] / [`encode_frame`] do a whole frame at a time.
 //!
-//! SPEC-CHECK: three framing details are assumed, not yet confirmed:
-//! - codeword bits are sent MSB first, bit 1 of an octet before bit 2;
-//! - the 10-bit codeword is the 7-bit shape index followed by the 3-bit
-//!   gain index (G.728 section 5.11 and the test-vector layout);
-//! - codewords start at the first octet of each H.221 frame. If the
-//!   Vision puts them elsewhere, set the offset with
-//!   [`H221Unpacker::with_offset`].
+//! Framing, from H.221 (03/2009) clause 4.2.2 and figure 5e: G.728 takes
+//! bits 1 and 2 of each octet; each 10-bit codeword is sent MSB first,
+//! bit 1 before bit 2, so one codeword fills 5 octets; and the first
+//! codeword of every H.221 frame starts a speech frame, so codewords are
+//! aligned to octet 1. [`H221Unpacker::with_offset`] remains for
+//! diagnosing captures that disagree.
 
 pub use oxideav_g728;
 use oxideav_g728::{DecoderFixed, EncoderFixed};

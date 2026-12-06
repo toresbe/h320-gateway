@@ -79,12 +79,11 @@ static DECODE_TABLE: [i16; 256] = {
 
 /// Value given to the missing bit 8 when 56 kbit/s A-law is widened to 64.
 ///
-/// Bit 8 is the least significant mantissa bit (inverted on the line by
-/// the even-bit rule). Either value is half a quantizer step off the
-/// middle of the 7-bit interval. A line value of 1 means a mantissa bit
-/// of 0, the level nearer zero, which keeps the idle-channel codewords
-/// `0xD5` / `0x55` unchanged.
-pub const H221_FILL_BIT: u8 = 0x01;
+/// H.221 (03/2009) figure 5d and table A.1: G.711 is truncated to bits
+/// 1 to 7 and "the PCM decoder sets bit 8 to zero". Bit 8 is the octet as
+/// transmitted, after the even-bit inversion, so this is a mantissa LSB of
+/// 1: the level farther from zero of the two candidates.
+pub const H221_FILL_BIT: u8 = 0x00;
 
 /// Widens one 56 kbit/s A-law octet (bits 1 to 7 valid, MSB-aligned, as
 /// `h221::Allocation::demux` delivers them) to a full PCMA codeword.

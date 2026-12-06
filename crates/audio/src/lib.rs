@@ -16,8 +16,8 @@
 //! ignored. Nothing here depends on the `h221` crate, so it can be tested
 //! alone.
 //!
-//! Details that are assumed but not yet checked against the
-//! recommendations or a capture are marked `SPEC-CHECK`.
+//! Bit placement follows H.221 (03/2009) figures 5d and 5e, checked
+//! against the recommendation text.
 
 pub mod alaw;
 pub mod g722;
