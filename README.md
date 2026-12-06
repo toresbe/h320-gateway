@@ -14,7 +14,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | `h242` | Capability exchange and mode control | Not started |
 | `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
-| `sip` | SIP user agent and RTP towards Asterisk | Not started |
+| `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test tool | Working, tested against Asterisk 22 in the Docker rig (`rig/`) |
 
 Everything above the ISDN backend is pure Rust with no hardware
 dependency, and is tested against a simulated terminal.
@@ -44,4 +44,5 @@ logs every BAS code, CRC result and alignment event.
 ```sh
 cargo test --all
 cargo clippy --all-targets -- -D warnings
+rig/run-test.sh   # SIP call through Asterisk in Docker; see rig/README.md
 ```
