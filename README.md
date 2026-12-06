@@ -47,10 +47,8 @@ The `isdn` crate's open points, also marked `SPEC-CHECK`:
   (`MisdnConfig::reverse_b_bits`, default on).
 - Broadcast SETUP through layer-2 channel 0 (the TEI manager) with
   `DL_UNITDATA_REQ`.
-- DSS1 rules taken from Q.931 itself rather than read: EN 300 403-1
-  V1.3.2 (checked) lists only ETSI's changes to Q.931, so the unchanged
-  timer values, T302 expiry, and clearing non-selected terminals with
-  cause 26 still need the Q.931 (05/1998) text.
+- (The DSS1 call control has been checked against Q.931 (05/1998),
+  EN 300 403-1 V1.3.2 and Q.850; those are no longer open.)
 - Whether the Vision sends HLC octet 4a ("initial" or "subsequent
   channel of H.221"), and otherwise whether it dials its second 64K
   channel to the same number. 2B association uses whichever it gets.

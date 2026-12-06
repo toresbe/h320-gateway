@@ -364,7 +364,24 @@ fn t303_retransmits_once_then_gives_up() {
     assert!(a.iter().any(|x| matches!(x,
         Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::NO_USER_RESPONDING)));
     assert!(has_event(&a, &Event::SessionEnded { session }));
+
+    // Call Abort until T312 (T303 + 2 s after the last SETUP): a late
+    // answer is cleared with cause 102.
+    let cr = first.call_ref.value as u8;
+    h.advance(Duration::from_secs(1));
+    h.rx(TE, answer(cr, MT::Alerting));
+    let (dest, rel) = single(h.sent());
+    assert_eq!(dest, L2Dest::Link(TE));
+    assert_eq!(rel.msg_type, MT::Release);
+    assert_eq!(rel.call_ref, CallRef::bri(cr, false));
+    assert_eq!(rel.cause().unwrap().value, cv::RECOVERY_ON_TIMER_EXPIRY);
+    h.advance(Duration::from_secs(1));
     assert_eq!(h.net.next_timeout(), None);
+    // After T312 the call reference is simply unknown.
+    h.rx(TE, answer(cr, MT::Alerting));
+    let (_, rc) = single(h.sent());
+    assert_eq!(rc.msg_type, MT::ReleaseComplete);
+    assert_eq!(rc.cause().unwrap().value, cv::INVALID_CALL_REFERENCE);
 }
 
 #[test]
@@ -645,4 +662,88 @@ fn first_answer_naming_another_channel_is_cleared() {
     let a = h.drain();
     assert!(a.iter().any(|x| matches!(x,
         Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::CHANNEL_UNACCEPTABLE)));
+}
+
+#[test]
+fn gateway_hangs_up_before_broadcast_is_answered() {
+    let mut h = Harness::new();
+    let (call, _) = h
+        .net
+        .setup(h.now, SetupParams::h320(Some("1"), None))
+        .unwrap();
+    let cr = single(h.sent()).1.call_ref.value as u8;
+    h.net
+        .disconnect(h.now, call, Cause::new(cv::USER_BUSY))
+        .unwrap();
+    assert!(h.drain().iter().all(|a| !matches!(a, Action::Send { .. })));
+    h.rx(TE, answer(cr, MT::Connect));
+    let (_, rel) = single(h.sent());
+    assert_eq!(rel.msg_type, MT::Release);
+    assert_eq!(rel.cause().unwrap().value, cv::USER_BUSY);
+}
+
+#[test]
+fn t301_clears_terminal_with_102_and_reports_no_answer() {
+    let mut h = Harness::new();
+    let (call, _) = h
+        .net
+        .setup(h.now, SetupParams::h320(Some("1"), None))
+        .unwrap();
+    let cr = single(h.sent()).1.call_ref.value as u8;
+    h.rx(TE, answer(cr, MT::Alerting));
+    h.drain();
+    h.advance(Duration::from_secs(180));
+    let (_, d) = single(h.sent());
+    assert_eq!(d.msg_type, MT::Disconnect);
+    assert_eq!(d.cause().unwrap().value, cv::RECOVERY_ON_TIMER_EXPIRY);
+    h.rx(TE, answer(cr, MT::Release));
+    let a = h.drain();
+    assert!(a.iter().any(|x| matches!(x,
+        Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::NO_ANSWER)));
+}
+
+#[test]
+fn rejection_causes_are_ranked() {
+    let mut h = Harness::new();
+    let (call, _) = h
+        .net
+        .setup(h.now, SetupParams::h320(Some("1"), None))
+        .unwrap();
+    let cr = single(h.sent()).1.call_ref.value as u8;
+    let rc = |v| answer(cr, MT::ReleaseComplete).with(Ie::Cause(Cause::new(v)));
+    h.rx(TE, rc(cv::INCOMPATIBLE_DESTINATION));
+    h.rx(9, rc(cv::USER_BUSY));
+    h.rx(10, rc(cv::CALL_REJECTED));
+    h.advance(Duration::from_secs(4));
+    let a = h.drain();
+    assert!(a.iter().any(|x| matches!(x,
+        Action::Event(Event::Released { call: c, cause, .. }) if *c == call && cause.value == cv::USER_BUSY)));
+}
+
+#[test]
+fn call_reference_procedural_errors() {
+    let mut h = Harness::new();
+    // STATUS ENQUIRY for an unknown call: STATUS, null state.
+    h.rx(TE, user(40, MT::StatusEnquiry));
+    let (_, st) = single(h.sent());
+    assert_eq!(st.msg_type, MT::Status);
+    assert!(st.ies.contains(&Ie::CallState(0)));
+    assert_eq!(st.cause().unwrap().value, cv::RESPONSE_TO_STATUS_ENQUIRY);
+
+    // A global call reference message other than RESTART: STATUS, 81.
+    h.rx(TE, Message::new(CallRef::global(false), MT::Information));
+    let (_, st) = single(h.sent());
+    assert_eq!(st.msg_type, MT::Status);
+    assert!(st.call_ref.is_global());
+    assert_eq!(st.cause().unwrap().value, cv::INVALID_CALL_REFERENCE);
+
+    // RESTART with the flag set is ignored.
+    h.rx(TE, Message::new(CallRef::global(true), MT::Restart));
+    assert!(h.sent().is_empty());
+
+    // A repeated SETUP for a call in progress is ignored.
+    h.rx(TE, setup(1, "1", true));
+    h.drain();
+    h.rx(TE, setup(1, "1", true));
+    assert!(h.drain().is_empty());
 }

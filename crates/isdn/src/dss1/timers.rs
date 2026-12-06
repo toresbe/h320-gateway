@@ -2,9 +2,9 @@ use std::time::Duration;
 
 /// Network-side layer 3 timers (Q.931 table 9-1, EN 300 403).
 ///
-/// Defaults follow Q.931 table 9-1 as modified by EN 300 403-1 V1.3.2:
-/// T309 is 6 to 12 s and T310 30 to 40 s in DSS1. SPEC-CHECK: the
-/// unmodified values come from Q.931 from memory, not the text.
+/// Defaults follow Q.931 (05/1998) table 9-1 as modified by EN 300 403-1
+/// V1.3.2: T309 is 6 to 12 s and T310 30 to 40 s in DSS1. T312 is
+/// derived as T303 + 2 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timers {
     /// ALERTING received, waiting for CONNECT. Q.931 minimum 3 minutes.

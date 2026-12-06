@@ -13,8 +13,13 @@
 //! association of two calls into one 2B (128 kbit/s) session.
 //!
 //! Not supported: supplementary services, suspend/resume, packet mode,
-//! several terminals answering one broadcast SETUP (the first responder
-//! wins and the rest are cleared with cause 26).
+//! and the full multi-terminal award of a broadcast SETUP. Q.931 5.2.8
+//! gives the call to the first CONNECT; here the first terminal to answer
+//! at all is bound, and any other terminal is cleared with RELEASE, cause
+//! 26 (5.3.2 b). With one terminal on the bus the two are the same.
+//!
+//! Checked against Q.931 (05/1998), EN 300 403-1 V1.3.2 and Q.850
+//! (10/2018).
 //!
 //! # 2B sessions
 //!
@@ -314,6 +319,12 @@ struct Call {
     setup: Option<Message>,
     /// The cause to report and to put in RELEASE after T305.
     cause: Option<Cause>,
+    /// When set, reported to the controller instead of the clearing
+    /// cause the terminal sees (for example 19 "no answer" when the
+    /// terminal is cleared with 102 "recovery on timer expiry").
+    report: Option<Cause>,
+    /// When the SETUP was last sent, for T312.
+    setup_at: Option<Instant>,
     announced: bool,
 }
 
@@ -348,6 +359,9 @@ pub struct Network {
     next_session: u32,
     next_cr: u8,
     actions: VecDeque<Action>,
+    /// Broadcast SETUPs in the Call Abort state: call reference, the cause
+    /// to clear late responders with, and the end of T312.
+    aborted: Vec<(u8, Cause, Instant)>,
 }
 
 impl Network {
@@ -361,6 +375,7 @@ impl Network {
             next_session: 1,
             next_cr: 1,
             actions: VecDeque::new(),
+            aborted: Vec::new(),
         }
     }
 
@@ -374,6 +389,7 @@ impl Network {
         self.calls
             .values()
             .flat_map(|c| c.timer.map(|t| t.deadline).into_iter().chain(c.t309))
+            .chain(self.aborted.iter().map(|a| a.2))
             .min()
     }
 
@@ -577,7 +593,9 @@ impl Network {
         }
         if c.ces.is_none() {
             // Broadcast SETUP not answered yet: nobody to send DISCONNECT
-            // to. Any late answer gets RELEASE COMPLETE, cause 81.
+            // to. Call Abort (Q.931 5.3.2 e1): anyone answering before T312
+            // runs out gets RELEASE with this cause.
+            self.abort(call, cause.clone());
             self.clear(call, cause);
             return Ok(());
         }
@@ -618,6 +636,8 @@ impl Network {
 
     /// Fire every timer whose deadline is at or before `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
+        // T312: the call references of aborted broadcast calls are free.
+        self.aborted.retain(|a| a.2 > now);
         let due: Vec<CallId> = self
             .calls
             .iter()
@@ -656,6 +676,8 @@ impl Network {
                 // A terminal rejected the broadcast SETUP and nobody else
                 // answered: clear with its cause instead of retrying.
                 if let Some(cause) = self.calls[&id].cause.clone() {
+                    // Q.931 5.2.5.3: report the retained cause.
+                    self.abort(id, Cause::new(cv::RECOVERY_ON_TIMER_EXPIRY));
                     self.clear(id, cause);
                     return;
                 }
@@ -663,29 +685,25 @@ impl Network {
                     let c = self.calls.get_mut(&id).unwrap();
                     let msg = c.setup.clone().unwrap();
                     let dest = c.dest();
+                    c.setup_at = Some(now);
                     c.timer = Some(Timer {
                         kind: TimerKind::T303,
                         deadline: now + timers.t303,
                         expired: 1,
                     });
                     self.send(dest, msg);
+                } else if self.calls[&id].ces.is_some() {
+                    // Point-to-point SETUP (Q.931 5.2.5.4 b): clear the
+                    // terminal with 102, report "no user responding".
+                    self.timer_clear(now, id, cv::NO_USER_RESPONDING);
                 } else {
-                    let c = &self.calls[&id];
-                    if c.ces.is_some() {
-                        let msg = Message::new(c.call_ref(), MT::ReleaseComplete)
-                            .with(Ie::Cause(Cause::new(cv::RECOVERY_ON_TIMER_EXPIRY)));
-                        self.send_on(id, msg);
-                    }
+                    // Broadcast: Call Abort (5.2.5.4 a).
+                    self.abort(id, Cause::new(cv::RECOVERY_ON_TIMER_EXPIRY));
                     self.clear(id, Cause::new(cv::NO_USER_RESPONDING));
                 }
             }
-            TimerKind::T301 => {
-                self.disconnect(now, id, Cause::new(cv::NO_ANSWER)).ok();
-            }
-            TimerKind::T310 => {
-                self.disconnect(now, id, Cause::new(cv::NO_USER_RESPONDING))
-                    .ok();
-            }
+            TimerKind::T301 => self.timer_clear(now, id, cv::NO_ANSWER),
+            TimerKind::T310 => self.timer_clear(now, id, cv::NO_USER_RESPONDING),
             TimerKind::T305 => {
                 let c = &self.calls[&id];
                 let cause = c.cause.clone().unwrap_or(Cause::new(cv::NORMAL_CLEARING));
@@ -767,11 +785,26 @@ impl Network {
             // Q.931 table 9-1, T303: a RELEASE COMPLETE to a broadcast
             // SETUP does not clear the call at once, since another
             // terminal may still answer. Keep the cause for T303 expiry.
+            // With several rejections, 17 beats 21 beats anything else,
+            // and 88 counts only if nothing else came (5.2.5.3).
             let cause = msg
                 .cause()
                 .cloned()
                 .unwrap_or(Cause::new(cv::NORMAL_UNSPECIFIED));
-            self.calls.get_mut(&id).unwrap().cause = Some(cause);
+            let rank = |c: &Cause| match c.value {
+                cv::USER_BUSY => 3,
+                cv::CALL_REJECTED => 2,
+                cv::INCOMPATIBLE_DESTINATION => 0,
+                _ => 1,
+            };
+            let call = self.calls.get_mut(&id).unwrap();
+            if call
+                .cause
+                .as_ref()
+                .is_none_or(|old| rank(&cause) > rank(old))
+            {
+                call.cause = Some(cause);
+            }
             return;
         }
         if c.ces.is_none() {
@@ -798,14 +831,18 @@ impl Network {
 
         match msg.msg_type {
             MT::Release => self.on_release(id, &msg),
+            // Q.931 5.8.3.2 e): SETUP for a call in progress is ignored.
+            MT::Setup => {}
             MT::ReleaseComplete => {
                 let cause = self.calls[&id].cause.clone();
+                // Q.931 5.8.4: 111 when an unexpected RELEASE COMPLETE
+                // carries no cause.
                 self.clear(
                     id,
                     msg.cause()
                         .cloned()
                         .or(cause)
-                        .unwrap_or(Cause::new(cv::NORMAL_CLEARING)),
+                        .unwrap_or(Cause::new(cv::PROTOCOL_ERROR)),
                 );
             }
             MT::Disconnect => self.on_disconnect(now, id, &msg),
@@ -841,9 +878,38 @@ impl Network {
             ..msg.call_ref
         };
         let rc = |v| Message::new(reply_cr, MT::ReleaseComplete).with(Ie::Cause(Cause::new(v)));
+        // A late answer to a broadcast SETUP in the Call Abort state.
+        if msg.call_ref.flag {
+            let aborted = self
+                .aborted
+                .iter()
+                .find(|a| a.0 as u16 == msg.call_ref.value && a.2 > now)
+                .map(|a| a.1.clone());
+            if let Some(cause) = aborted {
+                match msg.msg_type {
+                    MT::ReleaseComplete => {}
+                    MT::Release => self.send(
+                        L2Dest::Link(ces),
+                        Message::new(reply_cr, MT::ReleaseComplete),
+                    ),
+                    _ => self.send(
+                        L2Dest::Link(ces),
+                        Message::new(reply_cr, MT::Release).with(Ie::Cause(cause)),
+                    ),
+                }
+                return;
+            }
+        }
         match msg.msg_type {
             MT::Setup if !msg.call_ref.flag => self.on_setup(now, ces, msg),
             MT::Setup | MT::ReleaseComplete => {}
+            // 5.8.10: answer with the null state.
+            MT::StatusEnquiry => self.send(
+                L2Dest::Link(ces),
+                Message::new(reply_cr, MT::Status)
+                    .with(Ie::Cause(Cause::new(cv::RESPONSE_TO_STATUS_ENQUIRY)))
+                    .with(Ie::CallState(0)),
+            ),
             MT::Status => {
                 let state = msg.ies.iter().find_map(|ie| match ie {
                     Ie::CallState(s) => Some(*s),
@@ -874,8 +940,19 @@ impl Network {
     }
 
     fn handle_global(&mut self, ces: Ces, msg: Message) {
-        if msg.msg_type != MT::Restart {
-            return;
+        match msg.msg_type {
+            // Q.931 5.8.3.2 i): RESTART with the flag set is ignored.
+            MT::Restart if !msg.call_ref.flag => {}
+            MT::Restart | MT::RestartAck | MT::Status => return,
+            _ => {
+                // 5.8.3.2 f): STATUS, global call reference, null state,
+                // cause 81.
+                let st = Message::new(CallRef::global(!msg.call_ref.flag), MT::Status)
+                    .with(Ie::Cause(Cause::new(cv::INVALID_CALL_REFERENCE)))
+                    .with(Ie::CallState(0));
+                self.send(L2Dest::Link(ces), st);
+                return;
+            }
         }
         // Echo the restart indicator and channel identification.
         let mut ack = Message::new(CallRef::global(true), MT::RestartAck);
@@ -966,6 +1043,8 @@ impl Network {
                 hlc: msg.hlc(),
                 setup: None,
                 cause: None,
+                report: None,
+                setup_at: None,
                 announced: false,
             },
         );
@@ -1170,7 +1249,7 @@ impl Network {
             .cause()
             .cloned()
             .or(c.cause.clone())
-            .unwrap_or(Cause::new(cv::NORMAL_CLEARING));
+            .unwrap_or(Cause::new(cv::NORMAL_UNSPECIFIED));
         // Clear collision (5.3.5): both sides sent RELEASE, neither answers.
         if c.state != State::ReleaseRequest {
             let rc = Message::new(c.call_ref(), MT::ReleaseComplete);
@@ -1241,12 +1320,32 @@ impl Network {
             hlc: params.hlc,
             setup: Some(msg.clone()),
             cause: None,
+            report: None,
+            setup_at: Some(now),
             announced: true,
         };
         let dest = call.dest();
         self.calls.insert(id, call);
         self.send(dest, msg);
         Ok(id)
+    }
+
+    /// Clear the terminal with cause 102 after a timer, reporting
+    /// `report` to the controller (Q.931 5.2.5.3, 5.2.5.4).
+    fn timer_clear(&mut self, now: Instant, id: CallId, report: u8) {
+        self.calls.get_mut(&id).unwrap().report = Some(Cause::new(report));
+        self.disconnect(now, id, Cause::new(cv::RECOVERY_ON_TIMER_EXPIRY))
+            .ok();
+    }
+
+    /// Remember an unanswered broadcast SETUP until T312 (T303 + 2 s
+    /// after it was sent) so late answers are cleared with `cause`.
+    fn abort(&mut self, id: CallId, cause: Cause) {
+        let c = &self.calls[&id];
+        if let (Origin::Network, None, Some(at)) = (c.origin, c.ces, c.setup_at) {
+            let until = at + self.cfg.timers.t303 + std::time::Duration::from_secs(2);
+            self.aborted.push((c.cr, cause, until));
+        }
     }
 
     fn enter_release_request(&mut self, now: Instant, id: CallId) {
@@ -1270,9 +1369,10 @@ impl Network {
 
     /// Forget a call, free its B-channel and report it.
     fn clear(&mut self, id: CallId, cause: Cause) {
-        let Some(c) = self.calls.remove(&id) else {
+        let Some(mut c) = self.calls.remove(&id) else {
             return;
         };
+        let cause = c.report.take().unwrap_or(cause);
         if self.bchannels[c.bchannel.index()] == Some(id) {
             self.bchannels[c.bchannel.index()] = None;
         }
