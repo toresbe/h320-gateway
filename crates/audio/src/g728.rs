@@ -71,8 +71,8 @@ impl Encoder {
             samples.len().is_multiple_of(VECTOR_LEN),
             "partial G.728 vector"
         );
-        for v in samples.chunks_exact(VECTOR_LEN) {
-            codewords.push(self.encode_vector(v.try_into().unwrap()));
+        for v in samples.as_chunks::<VECTOR_LEN>().0 {
+            codewords.push(self.encode_vector(v));
         }
     }
 }
@@ -210,7 +210,12 @@ impl H221Packer {
 /// 10 ms of samples, assuming codewords are aligned to the frame.
 pub fn decode_frame(dec: &mut Decoder, audio: &[u8; 80]) -> [i16; SAMPLES_PER_FRAME] {
     let mut out = [0i16; SAMPLES_PER_FRAME];
-    for (i, chunk) in audio.chunks_exact(OCTETS_PER_CODEWORD).enumerate() {
+    for (i, chunk) in audio
+        .as_chunks::<OCTETS_PER_CODEWORD>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let c = chunk
             .iter()
             .fold(0u16, |acc, &o| (acc << 2) | u16::from(o >> 6));
@@ -222,8 +227,8 @@ pub fn decode_frame(dec: &mut Decoder, audio: &[u8; 80]) -> [i16; SAMPLES_PER_FR
 /// Encodes 10 ms of samples into the audio octets of one H.221 frame.
 pub fn encode_frame(enc: &mut Encoder, samples: &[i16; SAMPLES_PER_FRAME]) -> [u8; 80] {
     let mut out = [0u8; 80];
-    for (i, v) in samples.chunks_exact(VECTOR_LEN).enumerate() {
-        let c = enc.encode_vector(v.try_into().unwrap());
+    for (i, v) in samples.as_chunks::<VECTOR_LEN>().0.iter().enumerate() {
+        let c = enc.encode_vector(v);
         out[i * OCTETS_PER_CODEWORD..][..OCTETS_PER_CODEWORD].copy_from_slice(&H221Packer::pack(c));
     }
     out
@@ -313,8 +318,8 @@ mod tests {
         let mut enc = Encoder::new();
         let mut dec = Decoder::without_postfilter();
         let mut out = vec![];
-        for f in pcm.chunks_exact(SAMPLES_PER_FRAME) {
-            let audio = encode_frame(&mut enc, f.try_into().unwrap());
+        for f in pcm.as_chunks::<SAMPLES_PER_FRAME>().0 {
+            let audio = encode_frame(&mut enc, f);
             out.extend_from_slice(&decode_frame(&mut dec, &audio));
         }
         // Skip the first 250 ms while the backward adaptation settles.

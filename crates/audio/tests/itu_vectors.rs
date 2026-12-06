@@ -37,7 +37,9 @@ fn find(dir: &Path, stem: &str) -> Option<PathBuf> {
 
 fn words(path: &Path, big_endian: bool) -> Vec<i16> {
     let b = std::fs::read(path).unwrap();
-    b.chunks_exact(2)
+    b.as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             if big_endian {
                 i16::from_be_bytes([c[0], c[1]])
