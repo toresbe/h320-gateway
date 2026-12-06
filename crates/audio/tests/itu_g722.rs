@@ -4,7 +4,7 @@
 //! The sequences are ITU copyright and not in the repository. Point
 //! `G722_VECTORS` at the directory of 16-bit little-endian binaries from
 //! the G.722 software package (`G.722_MB-testvectors/g722-ts-le/bin`, files
-//! `bt1c1.xmt`, `bt2r1.cod`, `bt2r1.rc1` ...) and run
+//! `bt1c1.xmt`, `bt2r1.cod`, `bt3l1.rc1`, `bt3h1.rc0` ...) and run
 //! `cargo test -p audio --test itu_g722 -- --nocapture`.
 //!
 //! Formats (G.722 clause II.2.3): bit 0 of every word is the reset flag
@@ -104,17 +104,18 @@ fn g722_itu_sequences() {
         let codes = words(&c);
         for (n, rate) in [(1, Rate::K64), (2, Rate::K56), (3, Rate::K48)] {
             let (rl, rh) = decode(&codes, rate);
-            if let Some(r) = find(&dir, &format!("{stem}.rc{n}")) {
+            if let Some(r) = find(&dir, &format!("bt3l{k}.rc{n}")) {
                 failures += compare(&format!("decode {stem} RL mode {n}"), &rl, &words(&r));
                 checked += 1;
             }
-            if let Some(r) = find(&dir, &format!("{stem}.rc0")) {
+            if let Some(r) = find(&dir, &format!("bt3h{k}.rc0")) {
                 failures += compare(&format!("decode {stem} RH mode {n}"), &rh, &words(&r));
                 checked += 1;
             }
         }
     }
     eprintln!("{checked} comparisons");
+    assert_eq!(checked, 20, "expected 2 encoder and 18 decoder comparisons");
     assert!(checked > 0, "no recognisable files in {}", dir.display());
     assert_eq!(failures, 0);
 }
