@@ -1,0 +1,10 @@
+[package]
+name = "h221"
+version = "0.1.0"
+description = "ITU-T H.221 frame structure for 64 kbit/s audiovisual channels (H.320)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

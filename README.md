@@ -1,0 +1,47 @@
+# h320-gateway
+
+A gateway that lets an H.320 ISDN videophone (a Tandberg Vision 600) act as
+an ordinary SIP videophone in Asterisk. The ISDN side runs on a DrayTek
+miniVigor 128 USB in NT mode, through Linux's mISDN `hfcsusb` driver.
+
+Design and research notes: [H.320 videophone gateway: research and spec](https://claude.ai/artifact/6W7dBkqsSUfrXw2oeCzMLV).
+
+## Status
+
+| Crate | What it does | State |
+| --- | --- | --- |
+| `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
+| `h242` | Capability exchange and mode control | Not started |
+| `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
+| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
+| `sip` | SIP user agent and RTP towards Asterisk | Not started |
+
+Everything above the ISDN backend is pure Rust with no hardware
+dependency, and is tested against a simulated terminal.
+
+## Platform note
+
+Linux 7.1 removed the ISDN subsystem, including mISDN. The host that runs
+the miniVigor must stay on a kernel that still has it, such as 6.18 LTS.
+
+## Spec provenance
+
+The H.221 code follows ETSI ETS 300 144, the European text of ITU-T H.221.
+Details that could not yet be checked against the full tables are marked
+`SPEC-CHECK` in the source:
+
+- The order of video bits across octets and channels (tables 19-21).
+- The mapping of BAS bits onto the code polynomial (`bas::check_bits`).
+- Whether N5 = 1 means multiframe numbering is active.
+- Whether the A and E bits are zeroed in the CRC-4 computation.
+- The BAS code values in `bas::codes`.
+
+The first call with the real Vision 600 will settle these: the receiver
+logs every BAS code, CRC result and alignment event.
+
+## Development
+
+```sh
+cargo test --all
+cargo clippy --all-targets -- -D warnings
+```
