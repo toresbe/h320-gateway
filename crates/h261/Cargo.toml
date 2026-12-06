@@ -1,0 +1,10 @@
+[package]
+name = "h261"
+version = "0.1.0"
+description = "ITU-T H.261 BCH error-correction framing and RTP payload format (RFC 4587)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

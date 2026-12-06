@@ -12,7 +12,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | --- | --- | --- |
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working, tested in loopback |
 | `h242` | Capability exchange and mode control | Not started |
-| `h261` | H.261 BCH error-correction framing and RTP packetisation (RFC 4587) | Not started |
+| `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
 | `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend | Not started |
 | `sip` | SIP user agent and RTP towards Asterisk | Not started |
 
@@ -35,6 +35,14 @@ Details that could not yet be checked against the full tables are marked
 - Whether N5 = 1 means multiframe numbering is active.
 - Whether the A and E bits are zeroed in the CRC-4 computation.
 - The BAS code values in `bas::codes`.
+
+The H.261 code has its own `SPEC-CHECK` marks:
+
+- The framing pattern `00011011`, frame bit order and all-ones fill frames.
+- How many bad frames should drop error-correction lock (4 is a guess).
+- That RFC 4587 header fields are zero when a packet starts at a GOB.
+  Oversized GOBs are split at byte boundaries without MBAP/QUANT/MVD,
+  which needs a macroblock parser to do properly.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.
