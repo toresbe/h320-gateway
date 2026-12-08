@@ -20,3 +20,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rig/run-test.sh
+  gateway-rig:
+    # The gateway with a simulated Vision 600 calling Asterisk's echo test,
+    # at 64K and 128K (rig/README.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rig/run-gateway-test.sh

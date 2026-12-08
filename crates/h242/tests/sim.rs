@@ -329,3 +329,27 @@ fn call_starts_with_initial_commands() {
         .iter()
         .all(|&c| c == h242::codes::rate(1) || c == h242::codes::AUDIO_ALAW_0F));
 }
+
+/// Every frame time is demultiplexed with the mode it was sent in, through
+/// every mode change from mode 0F to 2B with video, including frames the
+/// H.221 receiver holds back for multiframe numbering. (A mode command
+/// applies from the next sub-multiframe, H.242.)
+#[test]
+fn mode_changes_apply_at_the_exact_frame() {
+    for delay in [0, 37, 333] {
+        let mut call = vision_calls_gateway(delay);
+        assert!(call.run_until(3000, |c| modes_are(c, TWO_B_VIDEO)
+            && media_ok(&c.callee, TWO_B_VIDEO, 50)));
+        call.run(50);
+        for t in [&call.caller, &call.callee] {
+            let modes: std::collections::HashSet<_> = t.media.iter().map(|m| m.mode).collect();
+            assert!(modes.len() >= 3, "{}: saw only {modes:?}", t.name);
+            let bad = t.media.iter().filter(|m| !media_matches_pattern(m)).count();
+            assert_eq!(
+                bad, 0,
+                "{}: {bad} frames demultiplexed in the wrong mode (delay {delay})",
+                t.name
+            );
+        }
+    }
+}

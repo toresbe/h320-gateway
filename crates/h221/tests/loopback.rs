@@ -123,10 +123,14 @@ fn corrects_bas_errors_and_reports_crc_errors() {
         rx.push(f);
     }
     let events: Vec<RxEvent> = rx.drain().collect();
-    assert!(events.contains(&RxEvent::Bas {
-        code: codes::AUDIO_G722_56,
-        corrected: 2
-    }));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RxEvent::Bas {
+            code: codes::AUDIO_G722_56,
+            corrected: 2,
+            ..
+        }
+    )));
     assert!(!events
         .iter()
         .any(|e| matches!(e, RxEvent::BasUncorrectable)));

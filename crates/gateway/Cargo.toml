@@ -1,0 +1,24 @@
+[package]
+name = "gateway"
+version = "0.1.0"
+description = "The H.320 gateway: call controller tying ISDN, H.221/H.242, H.261, audio and SIP together"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# audio (oxideav-g728) needs 1.95.
+rust-version = "1.95"
+
+[[bin]]
+name = "h320-gateway"
+path = "src/bin/h320-gateway.rs"
+
+[dependencies]
+audio = { path = "../audio" }
+h221 = { path = "../h221" }
+h242 = { path = "../h242" }
+h261 = { path = "../h261" }
+isdn = { path = "../isdn" }
+sip = { path = "../sip" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

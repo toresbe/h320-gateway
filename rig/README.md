@@ -40,6 +40,32 @@ them into a SIP INFO `picture_fast_update` towards the other leg. The
 gateway therefore has to accept both and map each to an H.230 fast update
 (VCU) towards the Vision.
 
+## Gateway test
+
+```sh
+rig/run-gateway-test.sh              # 64K, then 128K
+CHANNELS=2 rig/run-gateway-test.sh   # 128K only
+PREBUILT=1 rig/run-gateway-test.sh   # package a host build
+```
+
+This runs the real `h320-gateway` (at 172.30.0.22, registering as 100)
+with `--isdn sim`: a simulated Vision 600 on a mock ISDN line in the same
+process dials 600, Asterisk's echo test. The Vision sends a 1 kHz tone
+in G.728 and an H.261-shaped video stream whose every GOB carries a
+checkable pattern, goes from 1B to 2B, and sends a fast update request.
+It passes when the tone and intact pictures come back in both modes, and
+the picture update request that Asterisk's `Echo()` sends when video
+starts reaches the Vision as an H.230 VCU. A passing run ends with:
+
+```text
+RESULT channels=2 tx=G728+H261@2B rx=G728+H261@2B audio_rx=996 tone_ok=990 pictures_sent=86 pictures_ok=84 gobs_bad=0 vcu_sent=1 vcu_rx=1 fast_update_pictures=1 gw_keyframe_to_ip=2 gw_keyframe_from_ip=0/1 cleared=true
+PASS
+```
+
+`Echo()` does not send the Vision's own fast update request back (it went
+to Asterisk as RTCP FIR); `rig/run-test.sh` shows Asterisk turning a FIR
+into SIP INFO towards the other leg of a normal call.
+
 ## Your own softphone
 
 SIP (5060/udp) and Asterisk's RTP range (30000-30200/udp) are published on

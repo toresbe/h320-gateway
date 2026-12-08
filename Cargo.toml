@@ -7,3 +7,16 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/toresbe/h320-gateway"
 rust-version = "1.80"
+
+# oxideav-g728 0.0.8 shifts an i16 by 16 or more in its postfilter's
+# pitch tap (annex_g_pitch.rs, `ptap >> nrs`) when the pitch correlation
+# is tiny. Debug builds panic there; release builds wrap the shift. Until
+# upstream fixes it, debug builds wrap too, so tests behave like release.
+[profile.dev.package.oxideav-g728]
+overflow-checks = false
+opt-level = 3
+
+# The codecs run in real time in the end-to-end tests (16 G.728 coders
+# across four parallel calls); unoptimized they starve a 4-core CI runner.
+[profile.dev.package.audio]
+opt-level = 3
