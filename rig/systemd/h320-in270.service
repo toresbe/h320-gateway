@@ -1,0 +1,14 @@
+[Unit]
+Description=Vision test extension 270: live input from vision-play.sh
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=toresbe
+EnvironmentFile=/etc/h320-gateway/secrets.env
+ExecStart=/home/toresbe/projects/h320-gateway/rig/pbx/streamin.sh ${P270}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -155,8 +155,9 @@ pub fn find_device(name_or_id: &str) -> io::Result<DeviceInfo> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MisdnConfig {
     /// Reverse the bits of every B-channel octet, so callers see the first
-    /// bit on the line as the most significant. SPEC-CHECK: default true
-    /// on the assumption that hfcsusb delivers the first bit in the LSB.
+    /// bit on the line as the most significant. Confirmed on hardware
+    /// (2026-12-11): with this on, the Vision 600's H.221 FAS arrives in
+    /// bit 8, the least significant bit, as H.221 numbers it.
     pub reverse_b_bits: bool,
 }
 
@@ -174,7 +175,21 @@ pub struct MisdnPort {
     cfg: MisdnConfig,
     d: AsyncFd<OwnedFd>,
     buf: Vec<u8>,
+    /// Raw `ISDN_P_NT_S0` D-channel socket, used only to send
+    /// `PH_ACTIVATE_REQ`: the TEI manager behind the LAPD socket ignores
+    /// it. The kernel copies every D-channel message here too, so it is
+    /// drained and the copies dropped.
+    l1: OwnedFd,
+    /// Layer 1 state as last reported (G3 = up).
+    phys_up: bool,
+    /// When `recv_event` next asks layer 1 to activate if it is down.
+    next_activate: tokio::time::Instant,
 }
+
+/// How often to ask a deactivated line to come up. The Vision 600 waits
+/// for the network to activate layer 1 ("ISDN network is NOT ACTIVE")
+/// rather than activating it itself, so the NT must keep asking.
+const ACTIVATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl MisdnPort {
     /// Open device `dev` in NT mode. Only one NT layer-2 user is allowed
@@ -185,17 +200,53 @@ impl MisdnPort {
         // manager's upper layer: it receives from every terminal's L2.
         bind(&fd, &addr(dev, 0, 0, sys::GROUP_TEI))?;
         set_nonblocking(&fd)?;
-        Ok(MisdnPort {
+        // A raw NT D-channel socket can share the stack with the LAPD
+        // socket (confirmed on hfcsusb): both are layer-2 users of it.
+        let l1 = socket(libc::SOCK_DGRAM, sys::ISDN_P_NT_S0)?;
+        bind(&l1, &addr(dev, 0, 0, 0))?;
+        set_nonblocking(&l1)?;
+        let mut port = MisdnPort {
             dev,
             cfg,
             d: register(fd)?,
             buf: vec![0; sys::MAX_DATA_SIZE + sys::HEADER_LEN],
-        })
+            l1,
+            phys_up: false,
+            next_activate: tokio::time::Instant::now(),
+        };
+        port.activate_layer1()?;
+        Ok(port)
+    }
+
+    /// Ask layer 1 to activate (NT sends INFO 2). Harmless when it is
+    /// already active.
+    pub fn activate_layer1(&mut self) -> io::Result<()> {
+        self.drain_l1();
+        self.next_activate = tokio::time::Instant::now() + ACTIVATE_INTERVAL;
+        sendto(
+            &self.l1,
+            &sys::head(sys::PH_ACTIVATE_REQ, sys::MISDN_ID_ANY),
+            None,
+        )
+    }
+
+    fn drain_l1(&mut self) {
+        let mut buf = [0u8; 512];
+        // SAFETY: buffer is valid for its length; the socket is non-blocking.
+        while unsafe {
+            libc::recv(
+                self.l1.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
+        } > 0
+        {}
     }
 
     /// Keep layer 1 active even with no calls, so terminals do not need to
-    /// reactivate the line for each call. SPEC-CHECK: whether the Vision
-    /// 600 needs this.
+    /// reactivate the line for each call. The Vision 600 does not activate
+    /// the line itself, so the gateway holds it up.
     pub fn hold_layer1(&self, hold: bool) -> io::Result<()> {
         let v: libc::c_int = hold as libc::c_int;
         // SAFETY: IMHOLD_L1 reads one int.
@@ -233,6 +284,12 @@ fn try_recv_d(fd: &OwnedFd, buf: &mut [u8]) -> io::Result<Option<DEvent>> {
 fn parse_d(buf: &[u8], sa: &sys::SockaddrMisdn) -> Option<DEvent> {
     let (prim, _id) = sys::parse_head(buf)?;
     let payload = &buf[sys::HEADER_LEN..];
+    tracing::debug!(
+        "D rx: prim {prim:#x} ces {} tei {}: {}",
+        sa.channel,
+        sa.tei,
+        payload.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
     // recvmsg fills channel/tei/sapi from the message id for LAPD sockets.
     let ces = sa.channel as u16;
     Some(match prim {
@@ -302,6 +359,10 @@ impl IsdnPort for MisdnPort {
             L2Dest::Link(ces) => (sys::DL_DATA_REQ, ces as u8),
             L2Dest::Broadcast => (sys::DL_UNITDATA_REQ, 0),
         };
+        tracing::debug!(
+            "D tx: prim {prim:#x} ces {channel}: {}",
+            frame.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
         let mut msg = Vec::with_capacity(sys::HEADER_LEN + frame.len());
         msg.extend_from_slice(&sys::head(prim, channel as u32));
         msg.extend_from_slice(frame);
@@ -315,9 +376,31 @@ impl IsdnPort for MisdnPort {
 
     async fn recv_event(&mut self) -> io::Result<DEvent> {
         loop {
-            let mut guard = self.d.readable().await?;
+            let mut guard = tokio::select! {
+                g = self.d.readable() => g?,
+                _ = tokio::time::sleep_until(self.next_activate) => {
+                    if self.phys_up {
+                        self.drain_l1();
+                        self.next_activate = tokio::time::Instant::now() + ACTIVATE_INTERVAL;
+                    } else {
+                        self.activate_layer1()?;
+                    }
+                    continue;
+                }
+            };
             match try_recv_d(guard.get_ref().get_ref(), &mut self.buf) {
-                Ok(Some(ev)) => return Ok(ev),
+                Ok(Some(ev)) => {
+                    match ev {
+                        DEvent::PhysicalUp => self.phys_up = true,
+                        DEvent::PhysicalDown => {
+                            self.phys_up = false;
+                            self.next_activate = tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(500);
+                        }
+                        _ => {}
+                    }
+                    return Ok(ev);
+                }
                 Ok(None) => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     guard.clear_ready();
@@ -349,6 +432,7 @@ impl IsdnPort for MisdnPort {
                 fd,
                 reverse: self.cfg.reverse_b_bits,
                 scratch: Vec::new(),
+                pending: Vec::new(),
             },
         ))
     }
@@ -406,28 +490,53 @@ impl BChannelRx for MisdnBRx {
 
 /// Transmit half of a raw B-channel socket.
 ///
-/// The kernel queues whatever is written, so the caller must pace
-/// transmission at 8000 octets per second. The simplest way is to send as
-/// many octets as were received, since received data arrives at exactly
-/// the line rate. SPEC-CHECK: confirm hfcsusb fills idle (0xFF) when the
-/// transmit queue runs dry rather than underrunning visibly.
+/// The caller must pace transmission at 8000 octets per second. The
+/// simplest way is to send as many octets as were received, since
+/// received data arrives at exactly the line rate.
+///
+/// The kernel holds at most two messages per B-channel (the one being
+/// sent and one more, `hwchannel.c`); a third is refused with `EBUSY`.
+/// Octets are therefore kept here until the kernel has room, and sent as
+/// one message, so nothing is dropped and whatever was written ahead
+/// (such as an initial cushion) stays ahead. When the kernel runs dry,
+/// hfcsusb sends idle, which shifts the H.221 framing; seen on hardware
+/// as the Vision 600 losing frame alignment every few seconds.
 pub struct MisdnBTx {
     fd: Arc<AsyncFd<OwnedFd>>,
     reverse: bool,
     scratch: Vec<u8>,
+    /// Octets written but not yet accepted by the kernel.
+    pending: Vec<u8>,
 }
+
+/// Octets kept back at most; beyond this the oldest are dropped, which
+/// only happens if the channel stops taking data.
+const MAX_PENDING: usize = 8 * sys::MAX_DATA_SIZE;
 
 impl BChannelTx for MisdnBTx {
     async fn write(&mut self, data: &[u8]) -> io::Result<()> {
-        for chunk in data.chunks(sys::MAX_DATA_SIZE) {
+        self.pending.extend_from_slice(data);
+        if self.pending.len() > MAX_PENDING {
+            let excess = self.pending.len() - MAX_PENDING;
+            self.pending.drain(..excess);
+        }
+        while !self.pending.is_empty() {
+            let n = self.pending.len().min(sys::MAX_DATA_SIZE);
             self.scratch.clear();
             self.scratch
                 .extend_from_slice(&sys::head(sys::PH_DATA_REQ, sys::MISDN_ID_ANY));
-            self.scratch.extend_from_slice(chunk);
+            self.scratch.extend_from_slice(&self.pending[..n]);
             if self.reverse {
                 reverse_bits_in_place(&mut self.scratch[sys::HEADER_LEN..]);
             }
-            sendto(self.fd.get_ref(), &self.scratch, None)?;
+            match sendto(self.fd.get_ref(), &self.scratch, None) {
+                Ok(()) => {
+                    self.pending.drain(..n);
+                }
+                // The kernel's two slots are full: keep it for next time.
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => break,
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

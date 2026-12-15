@@ -23,6 +23,13 @@ pub struct RxMedia {
     /// Audio bits of each octet, MSB-aligned.
     pub audio: [u8; OCTETS_PER_FRAME],
     pub video: Vec<bool>,
+    /// The far end's audio can be trusted: it is not sending capabilities,
+    /// and has commanded its audio mode since it last did. During a
+    /// capability set its audio is unreliable: the Vision 600 changes its
+    /// audio coding while its BAS is still busy with the set, 240 ms
+    /// before the command for it can go out. Covers the start of the call
+    /// and any later capability exchange.
+    pub settled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +64,13 @@ pub struct Link {
     /// new mode).
     frame_mode: Mode,
     mode_changes: VecDeque<(u64, Mode)>,
+    /// The far end's audio is trusted from this initial-channel frame on
+    /// (see [`RxMedia::settled`]); `None` while it is sending capabilities
+    /// and has not commanded its audio since.
+    settled_from: Option<u64>,
+    settled: bool,
+    /// Classifies the initial channel's BAS codes for the above.
+    bas_items: crate::parse::BasParser,
     media: VecDeque<RxMedia>,
     events: VecDeque<Event>,
 }
@@ -76,6 +90,9 @@ impl Link {
             aligned_modes: VecDeque::new(),
             frame_mode: Mode::INITIAL,
             mode_changes: VecDeque::new(),
+            settled_from: None,
+            settled: false,
+            bas_items: crate::parse::BasParser::new(),
             media: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -146,6 +163,25 @@ impl Link {
             RxEvent::Bas { code, seq, .. } => {
                 self.control.rx_bas(ch, code);
                 if ch == 0 {
+                    // While the far end sends a capability set, its audio
+                    // may already be in a mode it can only command once the
+                    // set is through (the Vision 600 switches 240 ms early).
+                    // Trust it again from the next audio command on.
+                    match self.bas_items.push(code) {
+                        Some(item) if item.is_capability() || item == crate::parse::BasItem::CapMark => {
+                            self.settled_from = None;
+                            self.settled = false;
+                        }
+                        _ => {}
+                    }
+                    if self.settled_from.is_none()
+                        && code.attribute() == h221::bas::Attribute::AudioCommand
+                        && self.control.remote_capabilities().is_some()
+                    {
+                        self.settled_from = Some(seq + 1);
+                    }
+                }
+                if ch == 0 {
                     let mode = self.control.rx_mode();
                     let last = self
                         .mode_changes
@@ -158,10 +194,12 @@ impl Link {
                 }
             }
             RxEvent::Frame(f) => self.on_frame(ch, f),
-            RxEvent::BasUncorrectable
-            | RxEvent::Crc { .. }
-            | RxEvent::RemoteCrcError(_)
-            | RxEvent::Multiframe(_) => {}
+            RxEvent::Multiframe(info) => {
+                if self.control.config().trace_bas {
+                    self.events.push_back(Event::Multiframe { ch, info });
+                }
+            }
+            RxEvent::BasUncorrectable | RxEvent::Crc { .. } | RxEvent::RemoteCrcError(_) => {}
         }
         if let Some(io) = self.io[ch].as_ref() {
             if io.status != before {
@@ -189,6 +227,10 @@ impl Link {
                 // Changes without a BAS code (a reset after lost
                 // alignment) apply at once.
                 self.frame_mode = self.control.rx_mode();
+            }
+            if !self.settled && self.settled_from.is_some_and(|s| f.seq >= s) {
+                // (`settled` drops at once when capabilities start, above.)
+                self.settled = true;
             }
             let mode = self.frame_mode;
             if mode.channels <= 1 {
@@ -239,7 +281,12 @@ impl Link {
         alloc.demux(frames, &mut audio, &mut video);
         let n = video.len();
         let video = h221::bits::BitReader::with_len(video.as_bytes(), n).collect();
-        self.media.push_back(RxMedia { mode, audio, video });
+        self.media.push_back(RxMedia {
+            mode,
+            audio,
+            video,
+            settled: self.settled,
+        });
     }
 
     /// The next 10 ms of frames, one per connected channel (`None` for

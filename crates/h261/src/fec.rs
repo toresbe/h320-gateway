@@ -81,16 +81,33 @@ impl Encoder {
     /// Only call this when the queued video ends on a macroblock boundary,
     /// such as after a complete RFC 4587 packet. It can add up to about
     /// 5400 bits (about 2700 on average); H.261 annex D asks for stuffing
-    /// plus fill under 10%, so use it once per picture at most.
+    /// plus fill under 10%, so use it once per picture at most, or use
+    /// [`Encoder::pad_with_stuffing_up_to`].
     pub fn pad_with_stuffing(&mut self) -> usize {
+        self.pad_with_stuffing_up_to(usize::MAX).unwrap_or(0)
+    }
+
+    /// Like [`Encoder::pad_with_stuffing`], but only if it costs at most
+    /// `max_bits`; otherwise adds nothing and returns None, and the end of
+    /// the queued video waits for the next picture to fill its frame.
+    ///
+    /// Stuffing codes are 11 bits and a frame holds 492, so filling to an
+    /// exact frame boundary costs anywhere from 0 to 5401 bits. Padding
+    /// every picture at 10 pictures/s averages about 27 kbit/s, more than
+    /// half a 64K call's video channel; the first hardware call with the
+    /// Vision 600 overflowed on exactly that.
+    pub fn pad_with_stuffing_up_to(&mut self, max_bits: usize) -> Option<usize> {
         let mut k = 0;
         while (self.data.len() + MBA_STUFFING_BITS * k) % DATA_BITS != 0 {
             k += 1;
         }
+        if k * MBA_STUFFING_BITS > max_bits {
+            return None;
+        }
         for _ in 0..k {
             self.data.push_bits(MBA_STUFFING, MBA_STUFFING_BITS as u32);
         }
-        k
+        Some(k)
     }
 
     /// Builds the next 512-bit frame: video if 492 bits are queued,
@@ -316,6 +333,21 @@ mod tests {
                 s & 1 == 1
             })
             .collect()
+    }
+
+    #[test]
+    fn capped_stuffing_adds_nothing_when_too_costly() {
+        let mut enc = Encoder::new();
+        enc.push_data(&mut pattern_bits(1000, 4));
+        let need = {
+            let mut probe = Encoder::new();
+            probe.push_data(&mut pattern_bits(1000, 4));
+            probe.pad_with_stuffing() * MBA_STUFFING_BITS
+        };
+        assert_eq!(enc.pad_with_stuffing_up_to(need - 1), None);
+        assert_eq!(enc.pending(), 1000);
+        assert_eq!(enc.pad_with_stuffing_up_to(need), Some(need / MBA_STUFFING_BITS));
+        assert_eq!(enc.pending() % DATA_BITS, 0);
     }
 
     #[test]

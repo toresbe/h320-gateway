@@ -38,6 +38,10 @@ pub trait VideoPipeline: Send {
     /// The SIP side settled on `codec` with the far end's `fmtp`.
     fn negotiated(&mut self, _codec: sip::Codec, _fmtp: Option<&str>) {}
 
+    /// The H.221 video channel towards the Vision now carries this many
+    /// bit/s (it changes with the mode). An encoder aims at it.
+    fn isdn_video_rate(&mut self, _bits_per_second: usize) {}
+
     /// H.261 bits from the Vision, with the BCH framing already removed.
     /// Take what you need from `bits`; append packets to `out`.
     fn isdn_to_ip(&mut self, bits: &mut BitBuf, out: &mut Vec<VideoPacket>);
@@ -159,6 +163,9 @@ pub struct VideoStats {
     pub fec_corrected: u64,
     pub fec_uncorrectable: u64,
     pub overflows: u64,
+    /// BCH frames sent to the Vision, and how many of them carried video.
+    pub fec_frames_to_isdn: u64,
+    pub fec_video_frames_to_isdn: u64,
 }
 
 /// Both directions of video for one call.
@@ -251,13 +258,23 @@ impl VideoBridge {
         self.stats.h261_bits_to_isdn += bits.len() as u64;
         self.fec_tx.push_data(&mut bits);
         if boundary {
-            self.fec_tx.pad_with_stuffing();
+            // Push the picture out now only if that is cheap: about one
+            // frame's worth of stuffing, which happens for roughly one
+            // picture in eleven. Otherwise its last frame waits for the
+            // next picture. (A tenth of the channel per picture still
+            // overflowed the 64K video channel on hardware.)
+            self.fec_tx.pad_with_stuffing_up_to(h261::fec::DATA_BITS);
         }
         if self.fec_tx.pending() > self.max_pending {
             self.stats.overflows += 1;
             tracing::warn!(
-                "video for the ISDN side is {} bits behind; dropping it",
-                self.fec_tx.pending()
+                "video for the ISDN side is {} bits behind; dropping it \
+                 ({} RTP packets, {} H.261 bits in; {} BCH frames out, {} with video)",
+                self.fec_tx.pending(),
+                self.stats.rtp_packets_in,
+                self.stats.h261_bits_to_isdn,
+                self.stats.fec_frames_to_isdn,
+                self.stats.fec_video_frames_to_isdn,
             );
             self.fec_tx.discard_pending();
             return true;
@@ -269,6 +286,7 @@ impl VideoBridge {
     /// rate: one second's worth.
     pub fn set_isdn_video_rate(&mut self, bits_per_second: usize) {
         self.max_pending = bits_per_second.max(32_000);
+        self.pipeline.isdn_video_rate(bits_per_second);
     }
 
     /// Line bits for the multiplexer: BCH frames of queued video, or fill.
@@ -276,6 +294,10 @@ impl VideoBridge {
     pub fn line_bits(&mut self) -> impl Iterator<Item = bool> + '_ {
         std::iter::from_fn(move || {
             if self.line.is_empty() {
+                self.stats.fec_frames_to_isdn += 1;
+                if self.fec_tx.pending() >= h261::fec::DATA_BITS {
+                    self.stats.fec_video_frames_to_isdn += 1;
+                }
                 let mut f = self.fec_tx.next_frame();
                 self.line.append(&mut f);
             }
@@ -380,11 +402,16 @@ mod tests {
         assert!(stripped.len() > 20_000);
         assert_eq!(&stripped[..], &sent[pos..pos + stripped.len()]);
         // Markers on picture ends, timestamps stepping by 3 TR.
-        let markers: Vec<_> = got
+        // Bridge A pads a picture out only when that is cheap; otherwise
+        // its last frame waits for the next picture, bridge B flushes the
+        // rest when fill arrives and sends the tail later under the same
+        // timestamp. Count each picture once.
+        let mut markers: Vec<_> = got
             .iter()
             .filter(|p| p.marker)
             .map(|p| p.timestamp)
             .collect();
+        markers.dedup();
         assert!(markers.len() >= 25);
         for w in markers.windows(2) {
             assert_eq!(w[1].wrapping_sub(w[0]), 3 * TICKS_PER_TR);

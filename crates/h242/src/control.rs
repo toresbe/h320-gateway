@@ -46,7 +46,7 @@ use h221::BasCode;
 use crate::caps::CapabilitySet;
 use crate::codes::{self, CAP_MARK};
 use crate::h230::ControlIndication;
-use crate::mode::{select_mode, Mode, Preferences};
+use crate::mode::{select_mode_following, AudioMode, Mode, Preferences};
 use crate::parse::{BasItem, BasParser};
 
 /// Capability exchange timer (H.242 §8.1, at least 10 s).
@@ -61,6 +61,14 @@ pub const INIT_COMMANDS_MS: u32 = 440;
 /// H.242 lets outcome III restart forever; this crate reports a fault after
 /// this many restarts but keeps trying.
 const MAX_T1_RESTARTS: u8 = 3;
+
+/// A far-end audio change within this long of our own mode change is not
+/// followed (see [`Preferences::follow_remote_audio`]).
+const FOLLOW_HOLDOFF_MS: u64 = 1000;
+
+/// The far end's audio mode is followed once it has held this long, so the
+/// single steps of a multi-command mode switch are not.
+const FOLLOW_STABLE_MS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -79,6 +87,9 @@ pub struct Config {
     pub max_channels: usize,
     /// Report every BAS code sent and received as [`Event::Bas`].
     pub trace_bas: bool,
+    /// As the caller, wait this long after the capability exchange
+    /// before asking for the additional channel.
+    pub add_channel_delay_ms: u64,
 }
 
 impl Config {
@@ -89,6 +100,7 @@ impl Config {
             prefs: Preferences::default(),
             max_channels: 2,
             trace_bas: false,
+            add_channel_delay_ms: 0,
         }
     }
 }
@@ -158,6 +170,18 @@ pub enum Event {
         number: u8,
     },
     Fault(Fault),
+    /// Channel `ch`'s receive status changed (frame and multiframe
+    /// alignment, the far end's A bit).
+    ChannelStatus {
+        ch: usize,
+        status: ChannelStatus,
+    },
+    /// The multiframe bits of a multiframe received on channel `ch`,
+    /// when tracing is on.
+    Multiframe {
+        ch: usize,
+        info: h221::fas::MultiframeInfo,
+    },
     /// A BAS code, when tracing is on.
     Bas {
         ch: usize,
@@ -220,7 +244,19 @@ pub struct Control {
     /// A switch waiting for the far end's A bit to clear.
     held: Option<Mode>,
     rx_mode: Mode,
+    /// When `target` last changed, in ms of [`Control::tick`] time.
+    target_since: u64,
+    /// The audio mode the far end switched to on its own, which we follow.
+    followed_audio: Option<AudioMode>,
+    /// The far end went down to this many channels: transmit no more
+    /// until another channel connects.
+    remote_channels_limit: Option<u8>,
+    /// The far end has sent audio since the exchange finished.
+    remote_audio_seen: bool,
+    /// The far end's audio mode and since when (ms), for following it.
+    rx_audio: (AudioMode, u64),
     exchange_done: bool,
+    exchange_done_at: u64,
     t1: Option<u32>,
     t1_restarts: u8,
     /// Time left of the initial [1B][A-law] repetition.
@@ -261,7 +297,13 @@ impl Control {
             target: Mode::INITIAL,
             held: None,
             rx_mode: Mode::INITIAL,
+            target_since: 0,
+            followed_audio: None,
+            remote_audio_seen: false,
+            remote_channels_limit: None,
+            rx_audio: (AudioMode::G711A, 0),
             exchange_done: false,
+            exchange_done_at: 0,
             t1: None,
             t1_restarts: 0,
             init: Some(INIT_COMMANDS_MS),
@@ -315,6 +357,10 @@ impl Control {
     /// Advances the timers by `ms` milliseconds.
     pub fn tick(&mut self, ms: u32) {
         self.now += u64::from(ms);
+        self.follow_remote_audio();
+        if self.exchange_done {
+            self.maybe_request_channels();
+        }
         if expire(&mut self.init, ms) {
             self.start_exchange();
         }
@@ -350,6 +396,8 @@ impl Control {
             return;
         }
         let old = std::mem::replace(&mut c.status, st);
+        self.events.push_back(Event::ChannelStatus { ch, status: st });
+        let c = &mut self.chans[ch];
         if !st.frame_aligned {
             c.parser.reset();
             if ch == 0 {
@@ -411,6 +459,7 @@ impl Control {
 
     /// B-channel `ch` is connected to the far end.
     pub fn channel_connected(&mut self, ch: usize) {
+        self.remote_channels_limit = None;
         let mut c = Chan {
             connected: true,
             ta: Some(TA_MS),
@@ -523,13 +572,22 @@ impl Control {
 
     fn start_exchange(&mut self) {
         self.exchange_done = false;
+        self.followed_audio = None;
+        self.remote_audio_seen = false;
+        self.remote_channels_limit = None;
         self.t1 = Some(T1_MS);
         self.start_cap_tx();
     }
 
     fn select_now(&self) -> Mode {
         let remote = self.remote_caps.clone().unwrap_or_default();
-        select_mode(&self.cfg.caps, &remote, &self.cfg.prefs, self.channels_up())
+        select_mode_following(
+            &self.cfg.caps,
+            &remote,
+            &self.cfg.prefs,
+            self.channels_up().min(self.remote_channels_limit.unwrap_or(u8::MAX)),
+            self.followed_audio,
+        )
     }
 
     fn next_code(&mut self, ch: usize) -> BasCode {
@@ -599,12 +657,14 @@ impl Control {
         tx.group.extend(mode.commands_from(&self.target));
         tx.idle = mode.commands();
         tx.idle_pos = 0;
+        self.target_since = self.now;
         self.target = mode;
         self.held = None;
         self.t1 = None;
         self.t1_restarts = 0;
         if !self.exchange_done {
             self.exchange_done = true;
+            self.exchange_done_at = self.now;
             self.events.push_back(Event::CapabilityExchangeComplete);
         }
         self.maybe_request_channels();
@@ -612,6 +672,9 @@ impl Control {
 
     fn maybe_request_channels(&mut self) {
         if self.cfg.role != Role::Caller {
+            return;
+        }
+        if self.now < self.exchange_done_at + self.cfg.add_channel_delay_ms {
             return;
         }
         let Some(remote) = &self.remote_caps else {
@@ -628,6 +691,35 @@ impl Control {
     }
 
     /// Commands `mode` unless it is already the target.
+    /// Takes up the far end's audio mode once it has held for
+    /// [`FOLLOW_STABLE_MS`]; see [`Preferences::follow_remote_audio`].
+    fn follow_remote_audio(&mut self) {
+        let (audio, since) = self.rx_audio;
+        if !self.exchange_done
+            || !self.cfg.prefs.follow_remote_audio
+            || self.now < since + FOLLOW_STABLE_MS
+        {
+            return;
+        }
+        if audio != AudioMode::Off {
+            self.remote_audio_seen = true;
+        }
+        // Follow only a change the far end made on its own: one that began
+        // right after our own switch may be the far end following us, and
+        // answering it would ping-pong. Terminals also open with audio off
+        // while their encoder starts; only an Off after real audio is a
+        // choice.
+        if self.followed_audio == Some(audio)
+            || since < self.target_since + FOLLOW_HOLDOFF_MS
+            || (audio == AudioMode::Off && !self.remote_audio_seen)
+        {
+            return;
+        }
+        self.followed_audio = Some(audio);
+        let m = self.select_now();
+        self.apply_mode(m);
+    }
+
     fn apply_mode(&mut self, mode: Mode) {
         if self.chans[0].tx.cap.is_some() {
             // The end of the capability exchange will pick the mode.
@@ -640,6 +732,7 @@ impl Control {
         if mode == self.target {
             return;
         }
+        self.target_since = self.now;
         let tx = &mut self.chans[0].tx;
         tx.queue.push_back(mode.commands_from(&self.target));
         tx.idle = mode.commands();
@@ -714,9 +807,21 @@ impl Control {
                     }
                 }
                 let mut m = self.rx_mode;
+                let old_channels = m.channels;
                 if m.apply(code) && m != self.rx_mode {
                     self.rx_mode = m;
                     self.events.push_back(Event::RxMode(m));
+                    if m.audio != self.rx_audio.0 {
+                        self.rx_audio = (m.audio, self.now);
+                    }
+                    // The far end stepping down (say from 2B to 1B, before
+                    // it clears B2) is followed at once: staying at 2B
+                    // would put our video on a channel about to go.
+                    if self.exchange_done && m.channels < old_channels {
+                        self.remote_channels_limit = Some(m.channels);
+                        let m = self.select_now();
+                        self.apply_mode(m);
+                    }
                 }
             }
             BasItem::Ci(ci) => self.events.push_back(Event::ControlIndication(ci)),

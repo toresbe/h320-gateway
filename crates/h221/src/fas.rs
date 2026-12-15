@@ -9,7 +9,7 @@
 //! | Frames | Content |
 //! | --- | --- |
 //! | 1, 3, 5, 7, 9, 11 | multiframe alignment word `001011` |
-//! | 0, 2, 4, 6 | N1..N4, modulo-16 multiframe number, N1 = LSB |
+//! | 0, 2, 4, 6 | N1..N4, modulo-16 multiframe number counting down, N1 = LSB |
 //! | 8 | N5, multiframe numbering active |
 //! | 10, 12, 13 | L1..L3, channel number, L1 = LSB |
 //! | 14 | TEA, terminal equipment alarm |
@@ -28,7 +28,7 @@ pub const MAW: [bool; 6] = [false, false, true, false, true, true];
 pub struct MultiframeInfo {
     /// N1..N4, 0..=15.
     pub number: u8,
-    /// N5. SPEC-CHECK: assumed 1 = numbering active.
+    /// N5: 1 = numbering active (H.221 figure 4; the Vision 600 sends 1).
     pub numbering_active: bool,
     /// L1..L3, 0..=7. The initial channel is 1.
     pub channel: u8,

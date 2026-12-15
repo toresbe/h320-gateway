@@ -40,6 +40,10 @@ struct Args {
     fast_update: FastUpdateVia,
     no_bit_reverse: bool,
     trace_bas: bool,
+    overlap: bool,
+    setup_hlc: bool,
+    add_channel_delay_ms: Option<u64>,
+    video: gateway::config::PipelineFactory,
     sim_dial: Option<String>,
     sim_secs: u64,
     sim_vcu_at: Option<u64>,
@@ -53,7 +57,9 @@ fn usage() -> ! {
          --proxy HOST:PORT --local-ip IP\n\
          \x20   [--auth-user U] [--domain D] [--sip-port 5060] [--rtp-ports 20000-20099]\n\
          \x20   [--no-register] [--dial-target N] [--terminal-number MSN] [--channels 1|2]\n\
-         \x20   [--fast-update rtcp|info|both] [--no-bit-reverse] [--trace-bas]\n\
+         \x20   [--fast-update rtcp|info|both] [--no-bit-reverse] [--trace-bas] [--overlap] [--setup-hlc]\n\
+         \x20   [--add-channel-delay MS]\n\
+         \x20   [--video h261|h264|vp8]  (h264/vp8: transcode through ffmpeg)\n\
          \x20 simulation (--isdn sim):\n\
          \x20   [--sim-dial N | --sim-incoming] [--sim-secs 10] [--sim-vcu-at SECS]\n\
          \x20   [--sim-no-hlc] [--expect-fast-update]"
@@ -80,6 +86,10 @@ fn parse_args() -> Args {
         fast_update: FastUpdateVia::Rtcp,
         no_bit_reverse: false,
         trace_bas: false,
+        overlap: false,
+        setup_hlc: false,
+        add_channel_delay_ms: None,
+        video: gateway::config::passthrough,
         sim_dial: Some("600".into()),
         sim_secs: 10,
         sim_vcu_at: Some(5),
@@ -119,6 +129,19 @@ fn parse_args() -> Args {
             }
             "--no-bit-reverse" => a.no_bit_reverse = true,
             "--trace-bas" => a.trace_bas = true,
+            "--overlap" => a.overlap = true,
+            "--setup-hlc" => a.setup_hlc = true,
+            "--add-channel-delay" => {
+                a.add_channel_delay_ms = Some(val().parse().unwrap_or_else(|_| usage()))
+            }
+            "--video" => {
+                a.video = match val().as_str() {
+                    "h261" => gateway::config::passthrough,
+                    "h264" => gateway::config::transcode_h264_vp8,
+                    "vp8" => gateway::config::transcode_vp8_h264,
+                    _ => usage(),
+                }
+            }
             "--sim-dial" => a.sim_dial = Some(val()),
             "--sim-incoming" => a.sim_dial = None,
             "--sim-secs" => a.sim_secs = val().parse().unwrap_or_else(|_| usage()),
@@ -154,11 +177,23 @@ fn gateway_config(a: &Args) -> GatewayConfig {
     cfg.max_channels = a.channels;
     cfg.fast_update_to_ip = a.fast_update;
     cfg.trace_bas = a.trace_bas;
+    cfg.video_pipeline = a.video;
+    cfg.setup_hlc = a.setup_hlc;
+    if let Some(ms) = a.add_channel_delay_ms {
+        cfg.add_channel_delay_ms = ms;
+    }
     cfg
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // SIGTERM too (kill, systemd), so calls are cleared with BYE rather
+    // than left hanging at the far end.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
 
 #[tokio::main]
@@ -255,7 +290,15 @@ async fn main() -> ExitCode {
             tracing::warn!("cannot hold layer 1 active: {e}");
         }
         tracing::info!("ISDN: {:?} in NT mode", dev.name);
-        let gw = match gateway::start(cfg, port, isdn::dss1::Config::default(), sip_bind).await {
+        // Terminals such as the Vision 600 send the whole number in SETUP
+        // without Sending Complete. Waiting for more digits would hold
+        // every call (and every added channel) for T302, 15 s, so a number
+        // in SETUP is taken as complete. --overlap waits instead.
+        let mut dss1 = isdn::dss1::Config::default();
+        if !a.overlap {
+            dss1.number_complete = Some(Box::new(|_| true));
+        }
+        let gw = match gateway::start(cfg, port, dss1, sip_bind).await {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("cannot start: {e}");

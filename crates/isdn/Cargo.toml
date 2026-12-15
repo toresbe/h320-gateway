@@ -9,6 +9,7 @@ repository.workspace = true
 rust-version = "1.85"
 
 [dependencies]
+tracing = "0.1"
 tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

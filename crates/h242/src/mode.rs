@@ -155,6 +155,11 @@ pub struct Preferences {
     pub video: bool,
     /// Video is only worth sending above this rate (bit/s).
     pub min_video_rate: usize,
+    /// Transmit the audio mode the far end transmits, when both ends can
+    /// and video still fits. Terminals such as the Vision 600 expect
+    /// symmetric audio: a user's audio change reverts after about 2 s if
+    /// the far end does not follow.
+    pub follow_remote_audio: bool,
 }
 
 impl Default for Preferences {
@@ -169,8 +174,42 @@ impl Default for Preferences {
             ],
             video: true,
             min_video_rate: 32_000,
+            follow_remote_audio: true,
         }
     }
+}
+
+/// Like [`select_mode`], but takes the far end's transmitted audio mode
+/// `remote_audio` (Off included, while video is on) when following it is
+/// preferred, both ends can receive it, and video still has some room.
+pub fn select_mode_following(
+    local: &CapabilitySet,
+    remote: &CapabilitySet,
+    prefs: &Preferences,
+    channels_up: u8,
+    remote_audio: Option<AudioMode>,
+) -> Mode {
+    let m = select_mode(local, remote, prefs, channels_up);
+    let Some(remote_audio) = remote_audio else {
+        return m;
+    };
+    if !prefs.follow_remote_audio
+        || remote_audio == m.audio
+        || (remote_audio == AudioMode::Off && m.video == VideoMode::Off)
+        || !(local.supports_audio(remote_audio) && remote.supports_audio(remote_audio))
+    {
+        return m;
+    }
+    let f = Mode {
+        audio: remote_audio,
+        ..m
+    };
+    // The far end chose this, so any room left for video will do (G.722
+    // at 56k on one B leaves 6.4 kbit/s); only a mode with none is refused.
+    if f.video != VideoMode::Off && f.video_rate() == 0 {
+        return m;
+    }
+    f
 }
 
 /// Chooses the mode to transmit, given what both ends can receive and how
@@ -282,5 +321,34 @@ mod tests {
         assert!(!m.apply(VCU));
         assert_eq!(target.commands_from(&target)[0], rate(2));
         assert_eq!(Mode::INITIAL.commands_from(&target)[..2], [VCF, VIDEO_OFF]);
+    }
+
+    #[test]
+    fn follows_remote_audio_while_video_has_room() {
+        let both = caps(true, 2);
+        let p = Preferences::default();
+        // 2B: G.722 leaves plenty for video, so it is followed.
+        let m = select_mode_following(&both, &both, &p, 2, Some(AudioMode::G722_56));
+        assert_eq!(m.audio, AudioMode::G722_56);
+        assert_eq!(m.video, VideoMode::H261);
+        // 1B: G.722 at 56k leaves a little room for video, so it is
+        // followed even below `min_video_rate`.
+        let m = select_mode_following(&both, &both, &p, 1, Some(AudioMode::G722_56));
+        assert_eq!(m.audio, AudioMode::G722_56);
+        assert_eq!(m.video, VideoMode::H261);
+        // Not following: our own choice.
+        let m = select_mode_following(&both, &both, &p, 1, None);
+        assert_eq!(m.audio, AudioMode::G728);
+        // Audio off, all of the line for video.
+        let m = select_mode_following(&both, &both, &p, 2, Some(AudioMode::Off));
+        assert_eq!(m.audio, AudioMode::Off);
+        assert_eq!(m.video, VideoMode::H261);
+        // Off by preference.
+        let p = Preferences {
+            follow_remote_audio: false,
+            ..Preferences::default()
+        };
+        let m = select_mode_following(&both, &both, &p, 2, Some(AudioMode::G722_56));
+        assert_eq!(m.audio, AudioMode::G728);
     }
 }

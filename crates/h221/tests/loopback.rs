@@ -101,7 +101,8 @@ fn aligns_after_random_prefix_and_delivers_frames() {
         let sent = k + 2;
         if let (Some(i), Some(n)) = (g.index, g.mf_number) {
             assert_eq!(usize::from(i), sent % 16);
-            assert_eq!(usize::from(n), (sent / 16) % 16);
+            // Multiframes are numbered counting down (H.221 §2.2).
+            assert_eq!(usize::from(n), (16 - (sent / 16) % 16) % 16);
         }
     }
     assert!(got.last().unwrap().index.is_some());

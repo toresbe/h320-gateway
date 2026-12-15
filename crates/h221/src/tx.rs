@@ -115,7 +115,10 @@ impl Transmitter {
         }
         self.index = (self.index + 1) % 16;
         if self.index == 0 {
-            self.mf.number = (self.mf.number + 1) % 16;
+            // H.221 §2.2: multiframes are numbered in descending order.
+            // (Counting up still lines up our own receiver, but the Vision
+            // 600 never synchronised an additional channel numbered so.)
+            self.mf.number = (self.mf.number + 15) % 16;
         }
     }
 }

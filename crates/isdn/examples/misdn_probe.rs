@@ -11,6 +11,7 @@
 //! incoming call, and prints the first octets and the octet rate of each
 //! B-channel, so the first session with the Vision 600 shows what it
 //! sends (bearer, HLC, numbers, 2B behaviour, H.221 FAS in the data).
+//! Set `MISDN_DUMP=<dir>` to also write each B-channel's octets to a file.
 
 #[cfg(target_os = "linux")]
 #[tokio::main]
@@ -91,6 +92,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut shown = false;
             let start = Instant::now();
             let mut last = start;
+            // MISDN_DUMP=<dir> writes each B-channel's raw octets to a file.
+            let mut dump = std::env::var_os("MISDN_DUMP").and_then(|d| {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|t| t.as_secs())
+                    .unwrap_or(0);
+                let path = std::path::Path::new(&d).join(format!("{b:?}-{secs}.raw"));
+                println!("{b:?} dumping to {}", path.display());
+                std::fs::File::create(path).ok()
+            });
             loop {
                 match rx.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -100,6 +111,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             shown = true;
                         }
                         total += n;
+                        if let Some(f) = dump.as_mut() {
+                            use std::io::Write;
+                            let _ = f.write_all(&buf[..n]);
+                        }
                     }
                 }
                 if last.elapsed() >= Duration::from_secs(5) {
