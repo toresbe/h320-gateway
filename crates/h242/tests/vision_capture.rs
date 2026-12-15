@@ -56,7 +56,10 @@ fn a_later_capability_set_unsettles_audio_until_the_next_audio_command() {
         step(&mut far, &mut us, &mut log);
     }
     let after = &log[before..];
-    let first_off = after.iter().position(|s| !s).expect("unsettled during the new set");
+    let first_off = after
+        .iter()
+        .position(|s| !s)
+        .expect("unsettled during the new set");
     assert!(after[first_off..].contains(&true), "settles again");
     assert_eq!(log.last(), Some(&true));
 }

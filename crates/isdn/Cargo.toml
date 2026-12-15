@@ -1,7 +1,7 @@
 [package]
 name = "isdn"
 version = "0.1.0"
-description = "ISDN port abstraction, mISDN NT-mode backend, mock backend and network-side DSS1 (Q.931) call control"
+description = "ISDN for the H.320 gateway: userspace HFC-S USB driver, NT layer 1 and LAPD, network-side DSS1 (Q.931) call control"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -18,3 +18,4 @@ tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

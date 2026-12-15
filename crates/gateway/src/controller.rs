@@ -99,10 +99,10 @@ struct Chan<P: IsdnPort> {
     call: CallId,
     b: Option<BChannelId>,
     tx: Option<P::BTx>,
-    /// The task reading the B-channel. A raw B-channel socket just goes
-    /// quiet when the call clears rather than returning EOF, so the task
-    /// must be stopped, or it keeps the socket (and the B-channel) open
-    /// and the next call on it fails with EBUSY.
+    /// The task reading the B-channel. A B-channel stays switched on until
+    /// both of its halves are dropped, and the receive half just goes
+    /// quiet when the call clears, so the task must be stopped or it keeps
+    /// the channel open into the next call.
     reader: Option<tokio::task::AbortHandle>,
     /// The idle cushion has gone out ahead of the first frame.
     primed: bool,
@@ -920,7 +920,11 @@ impl<P: IsdnPort> Gateway<P> {
             // Debug: the raw received octets of each channel, per call.
             use std::io::Write;
             let path = std::path::Path::new(&dir).join(format!("call{}-ch{ch}.raw", c.gen));
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let _ = f.write_all(data);
             }
         }

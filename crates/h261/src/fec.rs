@@ -346,7 +346,10 @@ mod tests {
         };
         assert_eq!(enc.pad_with_stuffing_up_to(need - 1), None);
         assert_eq!(enc.pending(), 1000);
-        assert_eq!(enc.pad_with_stuffing_up_to(need), Some(need / MBA_STUFFING_BITS));
+        assert_eq!(
+            enc.pad_with_stuffing_up_to(need),
+            Some(need / MBA_STUFFING_BITS)
+        );
         assert_eq!(enc.pending() % DATA_BITS, 0);
     }
 

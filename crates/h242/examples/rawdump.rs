@@ -47,7 +47,10 @@ fn main() {
         while let Some(m) = link.poll_media() {
             n += 1;
             if m.settled != was {
-                println!("media frame {n}: settled = {} ({:?})", m.settled, m.mode.audio);
+                println!(
+                    "media frame {n}: settled = {} ({:?})",
+                    m.settled, m.mode.audio
+                );
                 was = m.settled;
             }
         }

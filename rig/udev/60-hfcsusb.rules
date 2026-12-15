@@ -1,0 +1,10 @@
+# Give the H.320 gateway's userspace ISDN driver the miniVigor 128 USB
+# (and other HFC-S USB adapters), and keep the kernel's mISDN hfcsusb
+# driver off it if that module is still around.
+#
+#   sudo cp rig/udev/60-hfcsusb.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+#
+# The gateway unit runs as root, so the mode only matters for running
+# isdn_probe or the gateway as your own user (group "plugdev" here).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0675", ATTR{idProduct}=="1688", MODE="0660", GROUP="plugdev", TAG+="uaccess"

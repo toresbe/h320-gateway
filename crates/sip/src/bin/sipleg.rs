@@ -140,21 +140,34 @@ fn emit(line: &str) {
 /// User part of a From header value or URI: `"Bob" <sip:27@pbx>;tag=x` gives `27`.
 fn user_part(from: &str) -> String {
     let s = from.split_once("sip:").map(|(_, r)| r).unwrap_or(from);
-    let end = s.find(|c| c == '@' || c == '>' || c == ';').unwrap_or(s.len());
+    let end = s.find(['@', '>', ';']).unwrap_or(s.len());
     let u: String = s[..end]
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || "+*#-_.".contains(*c))
         .collect();
-    if u.is_empty() { "-".into() } else { u }
+    if u.is_empty() {
+        "-".into()
+    } else {
+        u
+    }
 }
 
 enum Call {
     Idle,
     /// We sent an INVITE and wait for the answer.
-    Dialling { call: CallHandle, sockets: MediaSockets },
+    Dialling {
+        call: CallHandle,
+        sockets: MediaSockets,
+    },
     /// An INVITE came in and is ringing until `answer` or `reject`.
-    Offered { call: CallHandle, offer: SessionDescription },
-    Up { call: CallHandle, media: MediaSession },
+    Offered {
+        call: CallHandle,
+        offer: SessionDescription,
+    },
+    Up {
+        call: CallHandle,
+        media: MediaSession,
+    },
 }
 
 struct Relay {
@@ -230,7 +243,11 @@ async fn main() -> ExitCode {
             video_out: SocketAddr::new(lo, args.relay_base + 6),
         },
         _ => {
-            eprintln!("cannot bind relay ports {} and {}", args.relay_base, args.relay_base + 2);
+            eprintln!(
+                "cannot bind relay ports {} and {}",
+                args.relay_base,
+                args.relay_base + 2
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -550,7 +567,9 @@ fn start_media(
         name(neg.audio.as_ref().map(|s| s.codec)),
         name(v.map(|s| s.codec)),
         v.map(|s| s.pt.to_string()).unwrap_or("-".into()),
-        v.and_then(|s| s.fmtp.clone()).filter(|f| !f.is_empty()).unwrap_or("-".into()),
+        v.and_then(|s| s.fmtp.clone())
+            .filter(|f| !f.is_empty())
+            .unwrap_or("-".into()),
     ));
     (media, ev)
 }

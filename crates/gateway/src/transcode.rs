@@ -126,8 +126,15 @@ impl IpVideo {
         };
         let mut v: Vec<String> = a.iter().map(|s| s.to_string()).collect();
         v.extend(
-            ["-b:v", TO_IP_BITRATE, "-maxrate", TO_IP_BITRATE, "-bufsize", TO_IP_BITRATE]
-                .map(String::from),
+            [
+                "-b:v",
+                TO_IP_BITRATE,
+                "-maxrate",
+                TO_IP_BITRATE,
+                "-bufsize",
+                TO_IP_BITRATE,
+            ]
+            .map(String::from),
         );
         v
     }
@@ -184,13 +191,17 @@ fn free_port_pair() -> std::io::Result<u16> {
 struct SdpFile(PathBuf);
 
 impl SdpFile {
-    fn new(name: &str, port: u16, pt: u8, rtpmap: &str, fmtp: Option<&str>) -> std::io::Result<Self> {
+    fn new(
+        name: &str,
+        port: u16,
+        pt: u8,
+        rtpmap: &str,
+        fmtp: Option<&str>,
+    ) -> std::io::Result<Self> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "h320gw-{}-{name}-{n}.sdp",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("h320gw-{}-{name}-{n}.sdp", std::process::id()));
         let mut s = format!(
             "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=h320gw\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
              m=video {port} RTP/AVP {pt}\r\na=rtpmap:{pt} {rtpmap}\r\n"
@@ -303,7 +314,15 @@ impl ToIsdn {
         // Every decoded frame once: an fps filter here fills gaps in the
         // IP side's timestamps with copies, and a far end whose clock
         // jumps then floods the encoder with hundreds of frames at once.
-        c.args(["-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]);
+        c.args([
+            "-fps_mode",
+            "passthrough",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "rawvideo",
+            "-",
+        ]);
         c.stdout(Stdio::piped());
         let mut child = c.spawn()?;
         let mut stdout = child.stdout.take().expect("piped");
@@ -337,14 +356,26 @@ impl ToIsdn {
         // Whatever the old encoder had in flight is half a picture now.
         self.output.drain();
         let bitrate = ((rate as f64 * RATE_SHARE) as usize).max(8_000);
-        let (w, h) = if rate >= CIF_MIN_RATE { CIF } else { (176, 144) };
+        let (w, h) = if rate >= CIF_MIN_RATE {
+            CIF
+        } else {
+            (176, 144)
+        };
         let mut c = ffmpeg();
         c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s"]);
         c.arg(format!("{}x{}", CIF.0, CIF.1));
         // Frames are stamped as they arrive, and the output rate is
         // fixed: frames arriving faster are dropped, gaps repeat the last
         // picture (which costs a few bits in H.261).
-        c.args(["-use_wallclock_as_timestamps", "1", "-i", "-", "-fps_mode", "cfr", "-vf"]);
+        c.args([
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-i",
+            "-",
+            "-fps_mode",
+            "cfr",
+            "-vf",
+        ]);
         let fps = if (w, h) == CIF { CIF_FPS } else { TO_ISDN_FPS };
         c.arg(format!("fps={fps},scale={w}:{h}"));
         let b = bitrate.to_string();
@@ -494,7 +525,9 @@ impl FfmpegTranscoder {
                 Err(e) => return self.fail("the decoder", e),
             }
         }
-        let Some(t) = self.to_isdn.as_mut() else { return };
+        let Some(t) = self.to_isdn.as_mut() else {
+            return;
+        };
         if self.rate == 0 {
             return;
         }
@@ -605,11 +638,20 @@ mod tests {
     #[ignore]
     fn h264_to_h261_and_back() {
         let src = UdpSocket::bind("127.0.0.1:0").unwrap();
-        src.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        src.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
         let port = src.local_addr().unwrap().port();
         let _gen = Proc(
             Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi"])
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-re",
+                    "-f",
+                    "lavfi",
+                ])
                 .args(["-i", "testsrc=size=640x480:rate=30", "-t", "6"])
                 .args(IpVideo::H264.encoder_args())
                 .args(["-pix_fmt", "yuv420p", "-f", "rtp", "-pkt_size", "1200"])
@@ -650,11 +692,17 @@ mod tests {
             h261 = BitBuf::new();
         }
         let secs = start.elapsed().as_secs_f64();
-        eprintln!("H.261 {h261_bits} bits in {secs:.1} s; {} H.264 packets back", back.len());
+        eprintln!(
+            "H.261 {h261_bits} bits in {secs:.1} s; {} H.264 packets back",
+            back.len()
+        );
         assert!(h261_bits > 50_000, "too little H.261: {h261_bits}");
         // Within the rate, allowing for the start-up and an intra picture.
         assert!((h261_bits as f64) < 108_800.0 * secs * 1.3);
         assert!(back.len() > 10, "no H.264 came back");
-        assert!(after_restart > 20_000, "video stopped after the restart: {after_restart}");
+        assert!(
+            after_restart > 20_000,
+            "video stopped after the restart: {after_restart}"
+        );
     }
 }

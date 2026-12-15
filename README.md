@@ -2,7 +2,8 @@
 
 A gateway that lets an H.320 ISDN videophone (a Tandberg Vision 600) act as
 an ordinary SIP videophone in Asterisk. The ISDN side runs on a DrayTek
-miniVigor 128 USB in NT mode, through Linux's mISDN `hfcsusb` driver.
+miniVigor 128 USB in NT mode, through the gateway's own userspace driver
+(no kernel ISDN support needed).
 
 Design and research notes: [H.320 videophone gateway: research and spec](https://claude.ai/artifact/6W7dBkqsSUfrXw2oeCzMLV).
 
@@ -14,7 +15,7 @@ Design and research notes: [H.320 videophone gateway: research and spec](https:/
 | `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 codec and 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 and G.722 bit-exact on their ITU test vectors |
 | `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working, tested against the simulated terminal |
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 (packetise at GOB start codes, depacketise with loss resync) | Working, tested in loopback |
-| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend, network-side DSS1 (Q.931) call control with 2B session association, Tokio driver | Working against the mock; mISDN backend untested on hardware |
+| `isdn` | `IsdnPort` trait; userspace HFC-S USB driver over usbfs behind a `Chip` trait; network-side layer-1 activation and LAPD (Q.921: TEI assignment, data links, broadcast); mock backend; network-side DSS1 (Q.931) call control with 2B session association; Tokio driver | DSS1 worked on hardware through mISDN; the userspace driver replaces mISDN and is tested end to end on a simulated chip, not yet on the miniVigor |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test tool | Working, tested against Asterisk 22 in the Docker rig (`rig/`) |
 | `gateway` | The `h320-gateway` program: call controller, audio bridge (H.221 audio modes to PCMA/G.722), video bridge (H.261 BCH framing to RFC 4587), fast update between H.230 and RTCP/SIP INFO, a simulated Vision 600 and a SIP echo peer | Full calls work end to end without hardware, at 64K and 128K, both directions, in `cargo test` and through Asterisk's echo test |
 
@@ -25,8 +26,9 @@ dependency, and is tested against a simulated terminal.
 
 ```sh
 cargo build --release -p gateway
-# On the miniVigor (mISDN device 0, or its name), registering as 100:
-target/release/h320-gateway --isdn misdn:0 --user 100 --password gw100 \
+# On the miniVigor (first HFC-S USB adapter, or hfcsusb:PORT such as
+# hfcsusb:3-2), registering as 100:
+target/release/h320-gateway --isdn hfcsusb --user 100 --password gw100 \
     --proxy ASTERISK_IP:5060 --local-ip THIS_HOST_IP
 ```
 
@@ -56,8 +58,27 @@ How it fits together (`crates/gateway`):
 
 ## Platform note
 
-Linux 7.1 removed the ISDN subsystem, including mISDN. The host that runs
-the miniVigor must stay on a kernel that still has it, such as 6.18 LTS.
+Linux 7.1 removed the ISDN subsystem, including mISDN, so the gateway
+drives the miniVigor itself from userspace through usbfs
+(`/dev/bus/usb`). Any current Linux kernel works and no modules are
+needed. The process needs read-write access to the device node: the
+systemd unit runs as root, and `rig/udev/60-hfcsusb.rules` opens it to
+a group for running tools as a normal user. If the old out-of-tree
+`hfcsusb` module is loaded it is detached from the device (not reset).
+
+The ISDN stack (`crates/isdn`):
+
+```text
+  driver / dss1 / q931      call control (layer 3)
+         | IsdnPort
+  nt::NtPort -- l1 (activation, T1) -- lapd (Q.921 network side)
+         | Chip
+  hfcsusb::HfcsUsb (usbfs)  |  chip::sim (tests)
+```
+
+To support another S/T chipset, implement `isdn::chip::Chip` for it
+(layer-1 commands and states, D-channel frames without FCS, transparent
+B-channels) and hand it to `NtPort::new`; nothing above changes.
 
 ## Spec provenance
 
@@ -90,19 +111,20 @@ too large for one RTP packet are split at byte boundaries, while RFC 4587
 
 The `isdn` crate's open points, also marked `SPEC-CHECK`:
 
-- Whether mISDN's transparent B-channel octets need bit reversal
-  (`MisdnConfig::reverse_b_bits`, default on).
-- Broadcast SETUP through layer-2 channel 0 (the TEI manager) with
-  `DL_UNITDATA_REQ`.
+- B-channel octets need bit reversal on the HFC (`HfcConfig::reverse_b_bits`,
+  default on; confirmed on hardware).
+- Broadcast SETUP goes out as a UI frame on SAPI 0, TEI 127.
 - (The DSS1 call control has been checked against Q.931 (05/1998),
   EN 300 403-1 V1.3.2 and Q.850; those are no longer open.)
 - Whether the Vision sends HLC octet 4a ("initial" or "subsequent
   channel of H.221"), and otherwise whether it dials its second 64K
   channel to the same number. 2B association uses whichever it gets.
 
-`cargo run -p isdn --example misdn_probe -- <device>` is the bring-up
-tool: it logs every link and call event, answers incoming calls and
-prints the first octets and rate of each B-channel.
+`cargo run -p isdn --example isdn_probe -- run` is the bring-up tool:
+it lists HFC-S USB adapters, logs every layer-1, LAPD and call event
+(`RUST_LOG=isdn=trace` for every frame), answers incoming calls and
+prints the first octets and rate of each B-channel. `ISDN_ECHO=1` loops
+each B-channel back to the caller.
 
 The first call with the real Vision 600 will settle these: the receiver
 logs every BAS code, CRC result and alignment event.

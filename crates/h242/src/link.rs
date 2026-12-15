@@ -168,7 +168,9 @@ impl Link {
                     // set is through (the Vision 600 switches 240 ms early).
                     // Trust it again from the next audio command on.
                     match self.bas_items.push(code) {
-                        Some(item) if item.is_capability() || item == crate::parse::BasItem::CapMark => {
+                        Some(item)
+                            if item.is_capability() || item == crate::parse::BasItem::CapMark =>
+                        {
                             self.settled_from = None;
                             self.settled = false;
                         }

@@ -6,7 +6,7 @@ After=network-online.target
 [Service]
 EnvironmentFile=/etc/h320-gateway/secrets.env
 Environment=RUST_LOG=info
-ExecStart=/home/toresbe/projects/h320-gateway/target/release/h320-gateway --isdn misdn:0 --user 27 --password ${P27} --proxy 192.168.2.31:5060 --local-ip 192.168.2.220 --sip-port 5070 --rtp-ports 40000-40099 --video h264
+ExecStart=/home/toresbe/projects/h320-gateway/target/release/h320-gateway --isdn hfcsusb --user 27 --password ${P27} --proxy 192.168.2.31:5060 --local-ip 192.168.2.220 --sip-port 5070 --rtp-ports 40000-40099 --video h264
 # SIGINT makes the gateway send BYE before it exits.
 KillSignal=SIGINT
 TimeoutStopSec=10

@@ -1,8 +1,9 @@
 //! `h320-gateway`: the H.320 to SIP gateway.
 //!
 //! ```text
-//! # On the miniVigor (mISDN device 0, or its name):
-//! h320-gateway --isdn misdn:0 --user 100 --password gw100 \
+//! # On the miniVigor (the first HFC-S USB adapter found; or name one with
+//! # hfcsusb:PORT, such as hfcsusb:3-2, see `isdn_probe`):
+//! h320-gateway --isdn hfcsusb --user 100 --password gw100 \
 //!     --proxy 192.0.2.10:5060 --local-ip 192.0.2.20
 //!
 //! # Without hardware: a simulated Vision 600 dials 600 through Asterisk.
@@ -53,7 +54,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: h320-gateway --isdn (misdn:DEVICE | sim) --user U --password P \
+        "usage: h320-gateway --isdn (hfcsusb[:PORT] | sim) --user U --password P \
          --proxy HOST:PORT --local-ip IP\n\
          \x20   [--auth-user U] [--domain D] [--sip-port 5060] [--rtp-ports 20000-20099]\n\
          \x20   [--no-register] [--dial-target N] [--terminal-number MSN] [--channels 1|2]\n\
@@ -265,31 +266,40 @@ async fn main() -> ExitCode {
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(dev) = a.isdn.strip_prefix("misdn:") {
-        use isdn::misdn;
-        let dev = match misdn::find_device(dev) {
+    if a.isdn == "hfcsusb" || a.isdn.starts_with("hfcsusb:") {
+        use isdn::hfcsusb;
+        use isdn::nt::{NtConfig, NtPort};
+        let which = a.isdn.strip_prefix("hfcsusb:");
+        let (dev, model) = match hfcsusb::find(which) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("mISDN device {dev}: {e}");
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        let port = match misdn::MisdnPort::open(
-            dev.id,
-            misdn::MisdnConfig {
+        let chip = match hfcsusb::HfcsUsb::open(
+            &dev,
+            hfcsusb::HfcConfig {
                 reverse_b_bits: !a.no_bit_reverse,
+                ..hfcsusb::HfcConfig::default()
             },
         ) {
-            Ok(p) => p,
+            Ok(c) => c,
             Err(e) => {
-                eprintln!("cannot open mISDN device {:?} in NT mode: {e}", dev.name);
+                eprintln!("cannot open {} at USB {}: {e}", model.name, dev.port);
                 return ExitCode::FAILURE;
             }
         };
-        if let Err(e) = port.hold_layer1(true) {
-            tracing::warn!("cannot hold layer 1 active: {e}");
-        }
-        tracing::info!("ISDN: {:?} in NT mode", dev.name);
+        // NtConfig holds layer 1 active (the Vision 600 waits for the
+        // network to activate it) with T1 = 1.6 s.
+        let port = match NtPort::new(chip, NtConfig::default()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot start the ISDN port: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        tracing::info!("ISDN: {} at USB {} in NT mode", model.name, dev.port);
         // Terminals such as the Vision 600 send the whole number in SETUP
         // without Sending Complete. Waiting for more digits would hold
         // every call (and every added channel) for T302, 15 s, so a number

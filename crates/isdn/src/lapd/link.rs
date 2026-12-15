@@ -237,7 +237,7 @@ impl Link {
     }
 
     fn reestablish(&mut self, now: Instant, cfg: &LapdConfig, out: &mut Outputs) {
-        // Unsent and unacknowledged messages are lost, as for mISDN; layer 3
+        // Unsent and unacknowledged messages are lost (Q.921 SDL); layer 3
         // recovers with its own timers.
         let was_up = self.is_up();
         self.queue.clear();

@@ -182,8 +182,10 @@ fn start() -> (
 ) {
     let (chip, bus) = sim::bus();
     let port = NtPort::new(chip, NtConfig::default()).unwrap();
-    let mut cfg = dss1::Config::default();
-    cfg.number_complete = Some(Box::new(|_| true));
+    let cfg = dss1::Config {
+        number_complete: Some(Box::new(|_| true)),
+        ..dss1::Config::default()
+    };
     let (drv, handle, notices) = Driver::new(port, cfg);
     tokio::spawn(drv.run());
     (

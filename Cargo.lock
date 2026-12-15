@@ -142,6 +142,7 @@ dependencies = [
  "libc",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

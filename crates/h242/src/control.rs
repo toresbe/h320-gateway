@@ -396,7 +396,8 @@ impl Control {
             return;
         }
         let old = std::mem::replace(&mut c.status, st);
-        self.events.push_back(Event::ChannelStatus { ch, status: st });
+        self.events
+            .push_back(Event::ChannelStatus { ch, status: st });
         let c = &mut self.chans[ch];
         if !st.frame_aligned {
             c.parser.reset();
@@ -585,7 +586,8 @@ impl Control {
             &self.cfg.caps,
             &remote,
             &self.cfg.prefs,
-            self.channels_up().min(self.remote_channels_limit.unwrap_or(u8::MAX)),
+            self.channels_up()
+                .min(self.remote_channels_limit.unwrap_or(u8::MAX)),
             self.followed_audio,
         )
     }
