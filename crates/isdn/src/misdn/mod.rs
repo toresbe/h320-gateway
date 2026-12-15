@@ -288,7 +288,10 @@ fn parse_d(buf: &[u8], sa: &sys::SockaddrMisdn) -> Option<DEvent> {
         "D rx: prim {prim:#x} ces {} tei {}: {}",
         sa.channel,
         sa.tei,
-        payload.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        payload
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
     // recvmsg fills channel/tei/sapi from the message id for LAPD sockets.
     let ces = sa.channel as u16;
@@ -394,8 +397,8 @@ impl IsdnPort for MisdnPort {
                         DEvent::PhysicalUp => self.phys_up = true,
                         DEvent::PhysicalDown => {
                             self.phys_up = false;
-                            self.next_activate = tokio::time::Instant::now()
-                                + std::time::Duration::from_millis(500);
+                            self.next_activate =
+                                tokio::time::Instant::now() + std::time::Duration::from_millis(500);
                         }
                         _ => {}
                     }

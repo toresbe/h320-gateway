@@ -17,10 +17,14 @@
 //! Points not yet confirmed against the specifications or the hardware
 //! are marked `SPEC-CHECK` in the source.
 
+pub mod chip;
 pub mod driver;
 pub mod dss1;
+pub mod l1;
+pub mod lapd;
 #[cfg(target_os = "linux")]
 pub mod misdn;
 pub mod mock;
+pub mod nt;
 pub mod port;
 pub mod q931;

@@ -17,7 +17,7 @@ type Chunk = Vec<u8>;
 
 /// Both ends of one B-channel, created on first use by either side.
 #[derive(Default)]
-struct BPipes {
+pub(crate) struct BPipes {
     /// Network to terminal: (sender for the port, receiver for the line).
     to_line: Option<(
         mpsc::UnboundedSender<Chunk>,
@@ -43,7 +43,7 @@ impl BPipes {
     }
 }
 
-type SharedB = Arc<Mutex<[BPipes; 2]>>;
+pub(crate) type SharedB = Arc<Mutex<[BPipes; 2]>>;
 
 /// The gateway's side of a mock line.
 pub struct MockPort {
@@ -97,17 +97,7 @@ impl IsdnPort for MockPort {
     }
 
     async fn open_b(&mut self, ch: BChannelId) -> io::Result<(MockBRx, MockBTx)> {
-        let mut b = self.b.lock().unwrap();
-        let p = &mut b[ch.index()];
-        // Reopening (a new call on the same channel) starts fresh pipes;
-        // the line must take its ends again.
-        if p.to_port.as_ref().is_some_and(|(_, r)| r.is_none()) {
-            *p = BPipes::default();
-        }
-        p.ensure();
-        let rx = p.to_port.as_mut().unwrap().1.take().unwrap();
-        let tx = p.to_line.as_ref().unwrap().0.clone();
-        Ok((MockBRx::new(rx), MockBTx(tx)))
+        Ok(port_ends(&self.b, ch))
     }
 }
 
@@ -146,15 +136,35 @@ impl MockLine {
 
     /// The terminal's ends of a B-channel. Each half can be taken once.
     pub fn b_channel(&self, ch: BChannelId) -> io::Result<(MockBRx, MockBTx)> {
-        let mut b = self.b.lock().unwrap();
-        let p = &mut b[ch.index()];
-        p.ensure();
-        let rx = p.to_line.as_mut().unwrap().1.take().ok_or_else(|| {
+        line_ends(&self.b, ch)
+    }
+}
+
+/// The port's ends of a B-channel. Reopening (a new call on the same
+/// channel) starts fresh pipes; the line must take its ends again.
+pub(crate) fn port_ends(b: &SharedB, ch: BChannelId) -> (MockBRx, MockBTx) {
+    let mut b = b.lock().unwrap();
+    let p = &mut b[ch.index()];
+    if p.to_port.as_ref().is_some_and(|(_, r)| r.is_none()) {
+        *p = BPipes::default();
+    }
+    p.ensure();
+    let rx = p.to_port.as_mut().unwrap().1.take().unwrap();
+    let tx = p.to_line.as_ref().unwrap().0.clone();
+    (MockBRx::new(rx), MockBTx(tx))
+}
+
+/// The line's ends of a B-channel. Each half can be taken once.
+pub(crate) fn line_ends(b: &SharedB, ch: BChannelId) -> io::Result<(MockBRx, MockBTx)> {
+    let mut b = b.lock().unwrap();
+    let p = &mut b[ch.index()];
+    p.ensure();
+    let rx =
+        p.to_line.as_mut().unwrap().1.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::AddrInUse, format!("{ch:?} already taken"))
         })?;
-        let tx = p.to_port.as_ref().unwrap().0.clone();
-        Ok((MockBRx::new(rx), MockBTx(tx)))
-    }
+    let tx = p.to_port.as_ref().unwrap().0.clone();
+    Ok((MockBRx::new(rx), MockBTx(tx)))
 }
 
 /// Receive half of a mock B-channel.
