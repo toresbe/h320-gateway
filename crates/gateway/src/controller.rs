@@ -99,6 +99,24 @@ struct Chan<P: IsdnPort> {
     call: CallId,
     b: Option<BChannelId>,
     tx: Option<P::BTx>,
+    /// The task reading the B-channel. A B-channel stays switched on until
+    /// both of its halves are dropped, and the receive half just goes
+    /// quiet when the call clears, so the task must be stopped or it keeps
+    /// the channel open into the next call.
+    reader: Option<tokio::task::AbortHandle>,
+    /// The idle cushion has gone out ahead of the first frame.
+    primed: bool,
+}
+
+/// Idle octets written to a B-channel before the first frame: 80 ms.
+const TX_CUSHION_OCTETS: usize = 640;
+
+impl<P: IsdnPort> Drop for Chan<P> {
+    fn drop(&mut self) {
+        if let Some(r) = self.reader.take() {
+            r.abort();
+        }
+    }
 }
 
 struct Call<P: IsdnPort> {
@@ -123,6 +141,8 @@ struct Call<P: IsdnPort> {
     /// Octets received on the initial channel since the link started,
     /// and frames sent: the receive clock.
     rx_octets: u64,
+    /// Octets received per channel, for the debug log.
+    dbg_rx: [u64; 2],
     frames_sent: u64,
     last_rx: Instant,
     rx_video_on: bool,
@@ -352,6 +372,7 @@ impl<P: IsdnPort> Gateway<P> {
             audio_ts: 0,
             audio_started: false,
             rx_octets: 0,
+            dbg_rx: [0; 2],
             frames_sent: 0,
             last_rx: Instant::now(),
             rx_video_on: false,
@@ -363,11 +384,16 @@ impl<P: IsdnPort> Gateway<P> {
 
     /// Opens a B-channel and starts a reader task that forwards what it
     /// reads, tagged with the call generation and H.221 channel index.
-    async fn open_b(&mut self, gen: u64, ch: usize, b: BChannelId) -> Option<P::BTx> {
+    async fn open_b(
+        &mut self,
+        gen: u64,
+        ch: usize,
+        b: BChannelId,
+    ) -> (Option<P::BTx>, Option<tokio::task::AbortHandle>) {
         match self.isdn.open_b(b).await {
             Ok((mut rx, tx)) => {
                 let out = self.b_data_tx.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     let mut buf = vec![0u8; 1024];
                     loop {
                         match rx.read(&mut buf).await {
@@ -380,11 +406,11 @@ impl<P: IsdnPort> Gateway<P> {
                         }
                     }
                 });
-                Some(tx)
+                (Some(tx), Some(task.abort_handle()))
             }
             Err(e) => {
                 tracing::error!("cannot open {b:?}: {e}");
-                None
+                (None, None)
             }
         }
     }
@@ -432,11 +458,13 @@ impl<P: IsdnPort> Gateway<P> {
         }
         let mut c = self.new_call(Origin::Isdn);
         c.session = Some(session);
-        let tx = self.open_b(c.gen, 0, b).await;
+        let (tx, reader) = self.open_b(c.gen, 0, b).await;
         c.chans[0] = Some(Chan {
             call,
             b: Some(b),
             tx,
+            reader,
+            primed: false,
         });
         let Some(sockets) = self.bind_media().await else {
             self.reject_isdn(call, 47).await; // resource unavailable
@@ -474,11 +502,13 @@ impl<P: IsdnPort> Gateway<P> {
             return;
         }
         let gen = self.call.as_ref().unwrap().gen;
-        let tx = self.open_b(gen, 1, b).await;
+        let (tx, reader) = self.open_b(gen, 1, b).await;
         self.call.as_mut().unwrap().chans[1] = Some(Chan {
             call,
             b: Some(b),
             tx,
+            reader,
+            primed: false,
         });
         if let Err(e) = self.isdn.connect(call).await {
             tracing::error!("ISDN: cannot answer additional {call}: {e}");
@@ -498,20 +528,22 @@ impl<P: IsdnPort> Gateway<P> {
         };
         let gen = c.gen;
         let needs_open = c.chans[ch].as_ref().unwrap().tx.is_none();
-        let tx = if needs_open {
+        let (tx, reader) = if needs_open {
             self.open_b(gen, ch, b).await
         } else {
-            None
+            (None, None)
         };
         let max_channels = self.cfg.max_channels;
         let prefs = self.cfg.prefs.clone();
         let trace_bas = self.cfg.trace_bas;
+        let add_channel_delay_ms = self.cfg.add_channel_delay_ms;
         let c = self.call.as_mut().unwrap();
         {
             let chan = c.chans[ch].as_mut().unwrap();
             chan.b = Some(b);
             if needs_open {
                 chan.tx = tx;
+                chan.reader = reader;
             }
         }
         if ch == 0 {
@@ -531,6 +563,7 @@ impl<P: IsdnPort> Gateway<P> {
             h.prefs = prefs;
             h.max_channels = usize::from(max_channels.clamp(1, 2));
             h.trace_bas = trace_bas;
+            h.add_channel_delay_ms = add_channel_delay_ms;
             tracing::info!("H.242: starting as {role:?} with {:?}", h.caps);
             c.link = Some(Link::new(h));
             c.rx_octets = 0;
@@ -685,7 +718,9 @@ impl<P: IsdnPort> Gateway<P> {
             self.cfg.terminal_number.as_deref(),
             user_part(from).as_deref(),
         );
-        params.hlc = Some(Hlc::h221_videotelephony(false));
+        if self.cfg.setup_hlc {
+            params.hlc = Some(Hlc::h221_videotelephony(false));
+        }
         match self.isdn.setup(params).await {
             Ok((call, session)) => {
                 tracing::info!("ISDN: calling the Vision ({call}, {session})");
@@ -694,6 +729,8 @@ impl<P: IsdnPort> Gateway<P> {
                     call,
                     b: None,
                     tx: None,
+                    reader: None,
+                    primed: false,
                 });
                 self.call = Some(c);
                 self.publish();
@@ -789,7 +826,9 @@ impl<P: IsdnPort> Gateway<P> {
                 }
             }
             MediaEvent::Rtp(Kind::Video, p) => {
-                if c.tx_video_on && c.video.ip_rx(&p) {
+                // Dropped video needs a fresh intra picture: from our own
+                // encoder if the pipeline has one, else from the SIP side.
+                if c.tx_video_on && c.video.ip_rx(&p) && c.video.pipeline().isdn_wants_keyframe() {
                     self.request_keyframe_from_ip().await;
                 }
             }
@@ -869,6 +908,26 @@ impl<P: IsdnPort> Gateway<P> {
         if !link.is_connected(ch) {
             return;
         }
+        if let Some(n) = c.dbg_rx.get_mut(ch) {
+            let before = *n / 8000;
+            *n += data.len() as u64;
+            if *n / 8000 != before {
+                let sample: String = data.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                tracing::debug!("B rx ch{ch}: {} octets so far, sample {sample}", *n);
+            }
+        }
+        if let Some(dir) = std::env::var_os("H320_RAW_DUMP") {
+            // Debug: the raw received octets of each channel, per call.
+            use std::io::Write;
+            let path = std::path::Path::new(&dir).join(format!("call{}-ch{ch}.raw", c.gen));
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = f.write_all(data);
+            }
+        }
         link.push_rx(ch, data);
         if ch == 0 {
             c.rx_octets += data.len() as u64;
@@ -920,6 +979,20 @@ impl<P: IsdnPort> Gateway<P> {
                 continue;
             };
             if let Some(tx) = chan.tx.as_mut() {
+                // Frames go out one per frame received, so with nothing
+                // queued ahead any scheduling hiccup underruns the
+                // transmitter, which sends idle and shifts the Vision's
+                // frame alignment (seen on hardware as its A bit flicking
+                // on every few seconds). Lead the first frame with a
+                // cushion of idle. Not at open: the initial B-channel is
+                // opened before the call connects, and a cushion sent then
+                // has drained by the time frames start.
+                if !chan.primed {
+                    chan.primed = true;
+                    if let Err(e) = tx.write(&[0xFF; TX_CUSHION_OCTETS]).await {
+                        tracing::warn!("B-channel {ch}: cannot prefill: {e}");
+                    }
+                }
                 if let Err(e) = tx.write(&f).await {
                     tracing::warn!("B-channel {ch} write failed: {e}");
                 }
@@ -993,6 +1066,8 @@ impl<P: IsdnPort> Gateway<P> {
                             call,
                             b: None,
                             tx: None,
+                            reader: None,
+                            primed: false,
                         })
                     }
                     Err(e) => tracing::warn!("ISDN: cannot add a channel: {e}"),
@@ -1011,6 +1086,19 @@ impl<P: IsdnPort> Gateway<P> {
                 tracing::info!("H.221: the Vision numbered channel {ch} as {number}")
             }
             H242Event::Fault(f) => tracing::warn!("H.242: {f:?}"),
+            H242Event::Multiframe { ch, info } => tracing::debug!(
+                "H.221 ch{ch} multiframe: N {} N5 {} L {} TEA {}",
+                info.number,
+                info.numbering_active,
+                info.channel,
+                info.tea
+            ),
+            H242Event::ChannelStatus { ch, status } => tracing::info!(
+                "H.221 ch{ch}: frame {} multiframe {} remote alarm {}",
+                status.frame_aligned,
+                status.multiframe_aligned,
+                status.remote_alarm
+            ),
             H242Event::Bas { ch, dir, code } => {
                 tracing::debug!(
                     "BAS {dir:?} ch{ch}: {:03b} {:2} ({:?})",
@@ -1032,7 +1120,11 @@ impl<P: IsdnPort> Gateway<P> {
         };
         let mut video_out: Vec<VideoPacket> = Vec::new();
         while let Some(m) = link.poll_media() {
-            c.audio.isdn_rx(m.mode.audio, &m.audio);
+            if m.settled {
+                c.audio.isdn_rx(m.mode.audio, &m.audio);
+            } else {
+                c.audio.isdn_rx_unsettled();
+            }
             if m.mode.video == VideoMode::H261 {
                 c.rx_video_on = true;
                 video_out.extend(c.video.isdn_rx(&m.video));

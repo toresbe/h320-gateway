@@ -95,6 +95,8 @@ pub struct Config {
     /// Complete or T302 expiry complete a number.
     pub number_complete: Option<NumberComplete>,
     pub associate: Associate,
+    /// HLC for an additional call whose session's first call had none.
+    pub additional_hlc: Option<Hlc>,
 }
 
 impl Default for Config {
@@ -103,6 +105,7 @@ impl Default for Config {
             timers: Timers::default(),
             number_complete: None,
             associate: Associate::SameNumber,
+            additional_hlc: None,
         }
     }
 }
@@ -539,6 +542,9 @@ impl Network {
             }
         };
         params.bchannel = None;
+        if params.hlc.is_none() {
+            params.hlc = self.cfg.additional_hlc;
+        }
         if let Some(h) = params.hlc.as_mut() {
             if h.extended == Some(ie::hlc::EXT_H221_INITIAL) {
                 h.extended = Some(ie::hlc::EXT_H221_SUBSEQUENT);
@@ -1298,8 +1304,11 @@ impl Network {
             .with(Ie::SendingComplete);
         let s = self.sessions.get_mut(&session).unwrap();
         s.calls.push(id);
-        // A second call goes to the terminal that answered the first.
-        let ces = s.ces;
+        // Every SETUP is broadcast, the second call of a session too: the
+        // Tandberg Vision 600 answers a point-to-point SETUP with RELEASE
+        // COMPLETE, cause 81 (invalid call reference). The terminal that
+        // answered the first call answers this one too.
+        let ces = None;
         self.bchannels[b.index()] = Some(id);
         let call = Call {
             session,

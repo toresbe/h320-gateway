@@ -1,0 +1,14 @@
+[Unit]
+Description=Vision test extension 272: testvid2 loop
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=toresbe
+EnvironmentFile=/etc/h320-gateway/secrets.env
+ExecStart=/home/toresbe/projects/h320-gateway/rig/pbx/videosrc.sh 272 ${P272} /home/toresbe/Videos/h320/testvid2.mp4 5082 41400
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

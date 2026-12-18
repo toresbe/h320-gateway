@@ -33,13 +33,22 @@ struct Args {
     call: Option<String>,
     duration: Duration,
     expect_media: bool,
+    /// Local UDP port to take real video from: RTP packets sent there (for
+    /// example by ffmpeg's RTP muxer) are relayed as this call's video.
+    video_in: Option<u16>,
+    /// Local UDP port to take real audio from: RTP PCMA (20 ms packets)
+    /// sent there is relayed instead of the test tone.
+    audio_in: Option<u16>,
+    /// Video codec to offer and accept.
+    video_codec: sip::Codec,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: sipua --user U --password P --proxy HOST:PORT --local-ip IP \
          [--domain D] [--sip-port 5060] [--rtp-ports 20000-20099] \
-         (--call NUMBER | --answer) [--duration SECS] [--expect-media]"
+         (--call NUMBER | --answer) [--duration SECS] [--expect-media] [--video-in PORT] \
+         [--audio-in PORT] [--video-codec h261|h264|vp8]"
     );
     std::process::exit(2)
 }
@@ -57,6 +66,9 @@ fn parse_args() -> Args {
         call: None,
         duration: Duration::from_secs(10),
         expect_media: false,
+        video_in: None,
+        audio_in: None,
+        video_codec: sip::Codec::H261,
     };
     let mut answer = false;
     while let Some(flag) = it.next() {
@@ -82,6 +94,16 @@ fn parse_args() -> Args {
                 a.duration = Duration::from_secs(val().parse().unwrap_or_else(|_| usage()))
             }
             "--expect-media" => a.expect_media = true,
+            "--video-in" => a.video_in = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--audio-in" => a.audio_in = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--video-codec" => {
+                a.video_codec = match val().as_str() {
+                    "h261" => sip::Codec::H261,
+                    "h264" => sip::Codec::H264,
+                    "vp8" => sip::Codec::Vp8,
+                    _ => usage(),
+                }
+            }
             _ => usage(),
         }
     }
@@ -160,7 +182,16 @@ async fn main() -> ExitCode {
         }
     }
 
-    let media_cfg = MediaConfig::default();
+    let media_cfg = MediaConfig {
+        video: vec![args.video_codec],
+        // Relayed audio is A-law as it comes.
+        audio: if args.audio_in.is_some() {
+            vec![sip::Codec::Pcma]
+        } else {
+            MediaConfig::default().audio
+        },
+        ..MediaConfig::default()
+    };
     let sockets = match MediaSockets::bind(
         "0.0.0.0".parse().unwrap(),
         args.local_ip,
@@ -255,13 +286,46 @@ async fn main() -> ExitCode {
     let mut audio_tick = interval(Duration::from_millis(20));
     let mut video_tick = interval(Duration::from_millis(100));
     let started = Instant::now();
+    // A call whose far end is gone (no BYE came) sends no more RTP.
+    let mut last_rx = Instant::now();
+    const RTP_TIMEOUT: Duration = Duration::from_secs(10);
     let (mut audio_ts, mut video_ts, mut phase) = (0u32, 0u32, 0f64);
     let (mut sent_fir, mut sent_info) = (false, false);
     let mut ended_by_remote = false;
+    let video_in = match args.video_in {
+        Some(port) => match tokio::net::UdpSocket::bind(("127.0.0.1", port)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("cannot bind video input port {port}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let mut vbuf = vec![0u8; 2048];
+    let audio_in = match args.audio_in {
+        Some(port) => match tokio::net::UdpSocket::bind(("127.0.0.1", port)).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("cannot bind audio input port {port}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let mut abuf = vec![0u8; 2048];
 
     loop {
         tokio::select! {
-            _ = audio_tick.tick() => {
+            r = async { audio_in.as_ref().unwrap().recv(&mut abuf).await }, if audio_in.is_some() => {
+                if let Ok(n) = r {
+                    if let Some((_, _, payload)) = rtp_payload(&abuf[..n]) {
+                        let _ = media.send_audio(audio_ts, false, payload.to_vec()).await;
+                        audio_ts = audio_ts.wrapping_add(payload.len() as u32);
+                    }
+                }
+            }
+            _ = audio_tick.tick(), if audio_in.is_none() => {
                 let payload: Vec<u8> = (0..160).map(|_| {
                     phase += 2.0 * std::f64::consts::PI * 1000.0 / 8000.0;
                     alaw::encode((phase.sin() * 8000.0) as i16)
@@ -269,7 +333,14 @@ async fn main() -> ExitCode {
                 let _ = media.send_audio(audio_ts, audio_ts == 0, payload).await;
                 audio_ts = audio_ts.wrapping_add(160);
             }
-            _ = video_tick.tick() => {
+            r = async { video_in.as_ref().unwrap().recv(&mut vbuf).await }, if video_in.is_some() => {
+                if let Ok(n) = r {
+                    if let Some((ts, marker, payload)) = rtp_payload(&vbuf[..n]) {
+                        let _ = media.send_video(ts, marker, payload.to_vec()).await;
+                    }
+                }
+            }
+            _ = video_tick.tick(), if video_in.is_none() => {
                 // Three packets per picture at 10 fps. The payload is not
                 // real H.261: Asterisk relays video without looking at it.
                 for i in 0..3u8 {
@@ -279,7 +350,7 @@ async fn main() -> ExitCode {
                 }
                 video_ts = video_ts.wrapping_add(9000);
             }
-            ev = media_events.recv() => match ev {
+            ev = media_events.recv() => match ev.inspect(|_| last_rx = Instant::now()) {
                 Some(MediaEvent::Rtp(Kind::Audio, p)) => {
                     tally.audio_rx += 1;
                     if tone_present(&p.payload) {
@@ -303,9 +374,17 @@ async fn main() -> ExitCode {
                     ended_by_remote = true;
                     break;
                 }
+                Some(Event::IncomingCall { call, .. }) => {
+                    tracing::info!("busy: rejecting a second call");
+                    ep.reject(call, 486);
+                }
                 Some(e) => tracing::info!("{e:?}"),
                 None => break,
             },
+        }
+        if last_rx.elapsed() > RTP_TIMEOUT {
+            tracing::warn!("no RTP for {RTP_TIMEOUT:?}: ending the call");
+            break;
         }
         let t = started.elapsed();
         if caller && !sent_fir && t > Duration::from_secs(2) {
@@ -385,4 +464,24 @@ fn tone_present(payload: &[u8]) -> bool {
     let n = payload.len().max(1) as f64;
     let tone = (s * s + c * c) * 2.0 / n;
     e > 0.0 && tone / e > 0.8
+}
+
+/// Timestamp, marker and payload of one RTP packet (RFC 3550 5.1), or
+/// None if it is malformed.
+fn rtp_payload(p: &[u8]) -> Option<(u32, bool, &[u8])> {
+    if p.len() < 12 || p[0] >> 6 != 2 {
+        return None;
+    }
+    let marker = p[1] & 0x80 != 0;
+    let ts = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+    let mut off = 12 + 4 * (p[0] & 0x0f) as usize;
+    if p[0] & 0x10 != 0 {
+        let ext = p.get(off + 2..off + 4)?;
+        off += 4 + 4 * u16::from_be_bytes([ext[0], ext[1]]) as usize;
+    }
+    let mut end = p.len();
+    if p[0] & 0x20 != 0 {
+        end = end.checked_sub(*p.last()? as usize)?;
+    }
+    p.get(off..end).map(|pl| (ts, marker, pl))
 }

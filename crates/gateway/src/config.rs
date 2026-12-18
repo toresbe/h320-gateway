@@ -24,8 +24,20 @@ pub enum FastUpdateVia {
 
 pub type PipelineFactory = fn() -> Box<dyn VideoPipeline>;
 
-fn passthrough() -> Box<dyn VideoPipeline> {
+pub fn passthrough() -> Box<dyn VideoPipeline> {
     Box::new(H261Passthrough::new())
+}
+
+/// Transcodes to H.264 (preferred) or VP8 for the SIP side.
+pub fn transcode_h264_vp8() -> Box<dyn VideoPipeline> {
+    use crate::transcode::{FfmpegTranscoder, IpVideo};
+    Box::new(FfmpegTranscoder::new(vec![IpVideo::H264, IpVideo::Vp8]))
+}
+
+/// Transcodes to VP8 (preferred) or H.264 for the SIP side.
+pub fn transcode_vp8_h264() -> Box<dyn VideoPipeline> {
+    use crate::transcode::{FfmpegTranscoder, IpVideo};
+    Box::new(FfmpegTranscoder::new(vec![IpVideo::Vp8, IpVideo::H264]))
 }
 
 pub struct GatewayConfig {
@@ -45,6 +57,14 @@ pub struct GatewayConfig {
     /// Called number (MSN) in SETUPs towards the Vision, for calls from
     /// SIP. Terminals often ignore calls to numbers they do not own.
     pub terminal_number: Option<String>,
+    /// Send the H.221 videotelephony HLC in SETUPs towards the Vision. Off
+    /// by default: the Vision 600 silently ignores a SETUP that has it.
+    pub setup_hlc: bool,
+    /// When the gateway placed the call, wait this long after the
+    /// capability exchange before adding the second B-channel. The Vision
+    /// 600 answers a second call that comes sooner but never starts H.221
+    /// on it; 4 s after the exchange it syncs at once.
+    pub add_channel_delay_ms: u64,
     /// B-channels a call may use: 1 (64K) or 2 (128K).
     pub max_channels: u8,
     pub fast_update_to_ip: FastUpdateVia,
@@ -67,6 +87,8 @@ impl GatewayConfig {
             audio_codecs: vec![Codec::Pcma, Codec::G722],
             dial_target: None,
             terminal_number: None,
+            setup_hlc: false,
+            add_channel_delay_ms: 4000,
             max_channels: 2,
             fast_update_to_ip: FastUpdateVia::Rtcp,
             video_pipeline: passthrough,
