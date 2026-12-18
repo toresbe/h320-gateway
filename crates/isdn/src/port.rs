@@ -8,15 +8,15 @@
 //! - link status events (layer 1 and layer 2);
 //! - the two B-channels as transparent 64 kbit/s byte pipes.
 //!
-//! Layer 2 (LAPD and TEI assignment) belongs to the backend. With mISDN it
-//! runs in the kernel; the mock backend has no layer 2 at all.
+//! Layer 2 (LAPD and TEI assignment) belongs to the backend: [`crate::nt::NtPort`]
+//! runs [`crate::lapd`]; the mock backend has no layer 2 at all.
 
 use std::future::Future;
 use std::io;
 
 /// Connection endpoint suffix: identifies one layer-2 data link (one
-/// terminal TEI) on the port. Assigned by the backend; for mISDN it is the
-/// kernel's layer-2 channel number, not the TEI itself.
+/// terminal TEI) on the port. Assigned by the backend; for
+/// [`crate::nt::NtPort`] it is the TEI itself.
 pub type Ces = u16;
 
 /// Where a layer-3 frame goes.
@@ -40,8 +40,7 @@ pub enum BChannelId {
 impl BChannelId {
     pub const ALL: [BChannelId; 2] = [BChannelId::B1, BChannelId::B2];
 
-    /// 1 or 2: the channel number used in Q.931 channel identification
-    /// and in mISDN socket addresses.
+    /// 1 or 2: the channel number used in Q.931 channel identification.
     pub fn number(self) -> u8 {
         match self {
             BChannelId::B1 => 1,
@@ -132,8 +131,8 @@ pub trait BChannelTx: Send + 'static {
 ///
 /// HFC-S chips put the first bit on the line in the least significant bit
 /// of each octet, while ITU-T recommendations number the first bit on the
-/// line as bit 1, the most significant. SPEC-CHECK: confirm on the real
-/// miniVigor whether mISDN's transparent B-channel data needs this.
+/// line as bit 1, the most significant. Confirmed on the miniVigor with
+/// the Vision 600 (2026-12-11).
 pub fn reverse_bits_in_place(data: &mut [u8]) {
     for b in data {
         *b = b.reverse_bits();

@@ -119,6 +119,12 @@ fn down2(input: &[i16], out: &mut Vec<i16>) {
     }
 }
 
+/// A frame of G.728 that only repeats a 4-octet pattern: the Vision's
+/// filler while its encoder starts, never real speech.
+fn is_g728_filler(audio: &[u8; OCTETS_PER_FRAME]) -> bool {
+    audio.iter().enumerate().all(|(i, &o)| o == audio[i % 4])
+}
+
 fn resample(input: Vec<i16>, from: u32, to: u32, up: &mut Up2) -> Vec<i16> {
     if from == to {
         return input;
@@ -232,6 +238,11 @@ impl Transcode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioStats {
     pub isdn_frames_in: u64,
+    /// G.728 filler frames played as silence.
+    pub isdn_filler_frames: u64,
+    /// Frames before the far end finished mode initialization, played as
+    /// silence.
+    pub isdn_unsettled_frames: u64,
     pub rtp_packets_out: u64,
     pub rtp_packets_in: u64,
     pub isdn_frames_out: u64,
@@ -273,6 +284,16 @@ impl AudioBridge {
         if self.rx.as_ref().map(|t| t.mode) != Some(mode) {
             self.rx = Some(Transcode::new(mode));
         }
+        if mode == AudioMode::G728 && is_g728_filler(audio) {
+            // After switching to G.728 the Vision sends a fixed 8-bit
+            // pattern for about 2.5 s instead of codewords (10 bits each,
+            // so this can't be an encoder's output); decoded, it is a
+            // loud buzz. Play silence and keep the decoder fresh.
+            self.stats.isdn_filler_frames += 1;
+            self.rx = Some(Transcode::new(mode));
+            self.push_silence(mode);
+            return;
+        }
         let t = self.rx.as_mut().unwrap();
         if is_direct(mode, self.ip) {
             match self.ip {
@@ -289,6 +310,23 @@ impl AudioBridge {
         let pcm = t.isdn_to_linear(audio);
         let pcm = resample(pcm, mode_rate(mode), self.ip.sample_rate(), &mut t.up);
         t.linear_to_ip(self.ip, &pcm, &mut self.to_ip);
+    }
+
+    /// One received frame time whose audio is not to be trusted (the far
+    /// end is still in mode initialization): silence towards IP.
+    pub fn isdn_rx_unsettled(&mut self) {
+        self.stats.isdn_frames_in += 1;
+        self.stats.isdn_unsettled_frames += 1;
+        self.rx = None;
+        self.push_silence(AudioMode::G711A);
+    }
+
+    /// 10 ms of silence towards IP.
+    fn push_silence(&mut self, mode: AudioMode) {
+        let ip = self.ip;
+        let t = self.rx.get_or_insert_with(|| Transcode::new(mode));
+        let pcm = vec![0i16; (ip.sample_rate() / 100) as usize];
+        t.linear_to_ip(ip, &pcm, &mut self.to_ip);
     }
 
     /// The next 20 ms RTP payload for the IP side, once one is ready.
@@ -496,5 +534,26 @@ mod tests {
         b.ip_rx(&[0x55; 3000]);
         assert_eq!(b.playout_depth(), PLAYOUT_START);
         assert_eq!(b.stats.overflows, 1);
+    }
+}
+
+#[cfg(test)]
+mod filler_tests {
+    use super::*;
+
+    #[test]
+    fn vision_g728_filler_is_silence() {
+        let mut b = AudioBridge::new(IpAudio::Pcma);
+        let mut f = [0u8; OCTETS_PER_FRAME];
+        for (i, o) in f.iter_mut().enumerate() {
+            *o = [0xc0, 0x40, 0x40, 0x00][i % 4];
+        }
+        assert!(is_g728_filler(&f));
+        for _ in 0..4 {
+            b.isdn_rx(AudioMode::G728, &f);
+        }
+        let p = b.pop_rtp().unwrap();
+        assert!(p.iter().all(|&o| o == 0xD5), "{p:02x?}");
+        assert_eq!(b.stats.isdn_filler_frames, 4);
     }
 }

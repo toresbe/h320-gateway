@@ -2,7 +2,9 @@
 
 A gateway that lets an H.320 ISDN videophone (a Tandberg Vision 600) act as
 an ordinary SIP videophone in Asterisk. The ISDN side is a DrayTek
-miniVigor 128 USB in NT mode, with the Vision plugged straight into it.
+miniVigor 128 USB in NT mode, with the Vision plugged straight into it,
+driven by the gateway's own userspace driver (no kernel ISDN support
+needed).
 The SIP side registers with Asterisk as one extension and can transcode the
 Vision's H.261 to H.264 or VP8, since Asterisk does not transcode video.
 
@@ -22,31 +24,45 @@ the Vision, using about 75% of the H.221 video channel. Calls fall back to
 | `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 codec and 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 and G.722 bit-exact on their ITU test vectors |
 | `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working with the real Vision; regression test on a captured call (`tests/vision_capture.rs`) |
 | `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 | Working with the real Vision |
-| `isdn` | `IsdnPort` trait, mISDN backend (NT mode), mock backend, network-side DSS1 (Q.931) call control with 2B session association, Tokio driver | Working on the miniVigor through mISDN. **mISDN is being replaced**, see below |
+| `isdn` | `IsdnPort` trait; userspace HFC-S USB driver over usbfs behind a `Chip` trait; network-side layer-1 activation and LAPD (Q.921: TEI assignment, data links, broadcast); mock backend; network-side DSS1 (Q.931) call control with 2B session association; Tokio driver | DSS1 worked with the real Vision through mISDN. The userspace driver that replaced mISDN is tested end to end on a simulated chip, not yet on the miniVigor |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test endpoint; `sipleg`, one SIP leg driven over stdin/stdout for bridges to other call systems | Working against Asterisk 22 in the Docker rig and on a real Asterisk |
 | `gateway` | The `h320-gateway` program: call controller, audio bridge, video bridge or ffmpeg transcoder, fast update in both directions, a simulated Vision 600 and a SIP echo peer | Working with the real Vision; also `cargo test` and the Docker rig without hardware |
 
 Everything above the ISDN backend is pure Rust with no hardware
 dependency, and is tested against a simulated terminal.
 
-### The ISDN backend: mISDN, being replaced
+### The ISDN backend: a userspace HFC-S USB driver
 
-Today the `isdn` crate drives the miniVigor through Linux's mISDN `hfcsusb`
-driver. Linux 7.1 removed the ISDN subsystem, so this needs either an
-older kernel (6.18 LTS) or the mISDN and `hfcsusb` modules built out of
-tree, and the upstream `hfcsusb` layer 1 timer had to be raised for the
-Vision to activate.
+Linux 7.1 removed the ISDN subsystem, including mISDN, so the gateway
+drives the miniVigor itself from userspace through usbfs
+(`/dev/bus/usb`). Any current Linux kernel works and no modules are
+needed. The process needs read-write access to the device node: the
+systemd unit runs as root, and
+[`rig/udev/60-hfcsusb.rules`](rig/udev/60-hfcsusb.rules) opens it to a
+group for running tools as a normal user. If the old out-of-tree
+`hfcsusb` module is loaded it is detached from the device (not reset).
 
-That backend is being replaced by a userspace Rust driver for the HFC-S
-USB chip, talking to the miniVigor over USB directly, with a chip
-abstraction so that other ISDN chipsets can be added later. There will be
-no mISDN fallback, so mISDN setup is not documented here.
+The 128K calls above were made through mISDN, which this driver has
+replaced with no fallback. The driver has not yet carried a call on the
+miniVigor.
+
+```text
+  driver / dss1 / q931      call control (layer 3)
+         | IsdnPort
+  nt::NtPort -- l1 (activation, T1) -- lapd (Q.921 network side)
+         | Chip
+  hfcsusb::HfcsUsb (usbfs)  |  chip::sim (tests)
+```
+
+To support another S/T chipset, implement `isdn::chip::Chip` for it
+(layer-1 commands and states, D-channel frames without FCS, transparent
+B-channels) and hand it to `NtPort::new`; nothing above changes.
 
 ## Running the gateway
 
 ```sh
 cargo build --release -p gateway -p sip
-target/release/h320-gateway --isdn misdn:0 --user 27 --password SECRET \
+target/release/h320-gateway --isdn hfcsusb --user 27 --password SECRET \
     --proxy ASTERISK_IP:5060 --local-ip THIS_HOST_IP \
     --sip-port 5070 --rtp-ports 40000-40099 --video h264
 ```
@@ -60,6 +76,7 @@ Options:
 
 | Option | Effect |
 | --- | --- |
+| `--isdn hfcsusb[:PORT]` | The first HFC-S USB adapter, or the one on a USB port such as `hfcsusb:3-2` |
 | `--video h261\|h264\|vp8` | `h261` (default) passes H.261 through untouched. `h264` and `vp8` transcode through ffmpeg (`gateway::transcode`) and offer that codec first, the other second |
 | `--channels 1\|2` | Limit calls to 64K, or allow 128K (default) |
 | `--add-channel-delay MS` | On calls to the Vision, wait this long after the capability exchange before adding the second B-channel (default 4000) |
@@ -93,7 +110,8 @@ Options:
 
 Learned from calls with the real terminal, and built into the defaults:
 
-- It needs the network side to activate layer 1, and takes TEI 64.
+- It needs the network side to activate layer 1 (with a T1 of about
+  1.6 s; hfcsusb's 80 ms was too short), and takes TEI 64.
 - Its SETUP has bearer "unrestricted digital 64k", **no HLC**, no calling
   number, and the called number as keyed, **without Sending Complete**.
   Waiting for overlap digits held every call for 15 s, so a number in
@@ -102,8 +120,8 @@ Learned from calls with the real terminal, and built into the defaults:
   its **second channel to the same number**, with no HLC either. The
   gateway pairs the two calls by number.
 - Its capabilities: G.711, G.722 at 48k, G.728, H.261 QCIF and CIF at MPI 2.
-- B-channel octets are bit-reversed relative to mISDN's transparent mode
-  (H.221 FAS lines up with `reverse_b_bits` on).
+- B-channel octets are bit-reversed relative to the HFC's transparent
+  mode (H.221 FAS lines up with `HfcConfig::reverse_b_bits` on).
 - H.221 multiframe numbering counts down (H.221 §2.2).
 - On calls **to** the Vision:
   - it silently ignores a SETUP that carries the H.320 HLC, so the gateway
@@ -197,5 +215,5 @@ Tracing tools:
 ```sh
 cargo run -p h242 --example trace       # a simulated Vision: 1B to 2B, video on
 cargo run -p h242 --example rawdump -- CAPTURE.raw [FROM] [TO]   # BAS and audio per frame of a raw B-channel capture
-cargo run -p isdn --example misdn_probe -- DEVICE                # log link and call events, answer calls
+RUST_LOG=isdn=trace cargo run -p isdn --example isdn_probe -- run # list adapters, log L1/LAPD/call events, answer calls (ISDN_ECHO=1 loops B-channels back)
 ```

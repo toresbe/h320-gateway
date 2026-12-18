@@ -11,10 +11,12 @@ use std::collections::VecDeque;
 use crate::bits::Frame;
 use crate::rx::RxFrame;
 
-/// Position of a frame for alignment: multiframe number times 16 plus
-/// its index, modulo 256.
+/// Position of a frame for alignment, increasing with time modulo 256:
+/// 16 times how far the multiframe number has counted down (H.221 §2.2
+/// numbers multiframes in descending order), plus the frame's index.
 pub fn frame_key(frame: &RxFrame) -> Option<u8> {
-    Some(frame.mf_number?.wrapping_mul(16).wrapping_add(frame.index?))
+    let up = frame.mf_number?.wrapping_neg() & 0x0F;
+    Some(up.wrapping_mul(16).wrapping_add(frame.index?))
 }
 
 /// Frames older than this many frame times are dropped.
@@ -82,11 +84,13 @@ impl Aligner {
                 .iter()
                 .map(|q| q.front().map(|&(s, _)| s))
                 .collect::<Option<_>>()?;
-            // The newest head: every other head is at most 127 behind it.
+            // The newest head: every other head is at most 128 behind it.
+            // (With two channels exactly 128 apart either could be newest;
+            // "at most 128" picks one rather than none.)
             let newest = heads
                 .iter()
                 .copied()
-                .find(|&cand| heads.iter().all(|&h| cand.wrapping_sub(h) < 128))
+                .find(|&cand| heads.iter().all(|&h| cand.wrapping_sub(h) <= 128))
                 .unwrap_or(heads[0]);
             if heads.iter().all(|&h| h == newest) {
                 return Some((
@@ -97,16 +101,55 @@ impl Aligner {
                         .collect(),
                 ));
             }
+            let mut dropped = false;
             for q in &mut self.queues {
                 while let Some(&(s, _)) = q.front() {
                     let behind = newest.wrapping_sub(s);
-                    if behind > 0 && behind < 128 {
+                    if behind > 0 && behind <= 128 {
                         q.pop_front();
+                        dropped = true;
                     } else {
                         break;
                     }
                 }
             }
+            if !dropped {
+                // No head is behind the chosen one, yet they differ: never
+                // spin here (this hung the gateway once); drop the heads
+                // that are not at it.
+                for q in &mut self.queues {
+                    if q.front().is_some_and(|&(s, _)| s != newest) {
+                        q.pop_front();
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(mf_number: u8, index: u8) -> RxFrame {
+        RxFrame {
+            data: [0; crate::bits::OCTETS_PER_FRAME],
+            seq: 0,
+            index: Some(index),
+            mf_number: Some(mf_number),
+        }
+    }
+
+    #[test]
+    fn heads_half_the_numbering_apart_do_not_hang() {
+        // Keys 0 and 128: each head is exactly 128 behind the other. This
+        // once spun forever and hung the gateway.
+        let mut a = Aligner::new(2);
+        a.push(0, &frame(0, 0));
+        a.push(1, &frame(8, 0));
+        assert_eq!(frame_key(&frame(8, 0)), Some(128));
+        assert!(a.pop().is_none());
+        a.push(1, &frame(0, 0));
+        assert!(a.pop().is_some());
     }
 }

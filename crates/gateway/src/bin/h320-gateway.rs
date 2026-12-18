@@ -1,8 +1,9 @@
 //! `h320-gateway`: the H.320 to SIP gateway.
 //!
 //! ```text
-//! # On the miniVigor (mISDN device 0, or its name):
-//! h320-gateway --isdn misdn:0 --user 100 --password gw100 \
+//! # On the miniVigor (the first HFC-S USB adapter found; or name one with
+//! # hfcsusb:PORT, such as hfcsusb:3-2, see `isdn_probe`):
+//! h320-gateway --isdn hfcsusb --user 100 --password gw100 \
 //!     --proxy 192.0.2.10:5060 --local-ip 192.0.2.20
 //!
 //! # Without hardware: a simulated Vision 600 dials 600 through Asterisk.
@@ -40,6 +41,10 @@ struct Args {
     fast_update: FastUpdateVia,
     no_bit_reverse: bool,
     trace_bas: bool,
+    overlap: bool,
+    setup_hlc: bool,
+    add_channel_delay_ms: Option<u64>,
+    video: gateway::config::PipelineFactory,
     sim_dial: Option<String>,
     sim_secs: u64,
     sim_vcu_at: Option<u64>,
@@ -49,11 +54,13 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: h320-gateway --isdn (misdn:DEVICE | sim) --user U --password P \
+        "usage: h320-gateway --isdn (hfcsusb[:PORT] | sim) --user U --password P \
          --proxy HOST:PORT --local-ip IP\n\
          \x20   [--auth-user U] [--domain D] [--sip-port 5060] [--rtp-ports 20000-20099]\n\
          \x20   [--no-register] [--dial-target N] [--terminal-number MSN] [--channels 1|2]\n\
-         \x20   [--fast-update rtcp|info|both] [--no-bit-reverse] [--trace-bas]\n\
+         \x20   [--fast-update rtcp|info|both] [--no-bit-reverse] [--trace-bas] [--overlap] [--setup-hlc]\n\
+         \x20   [--add-channel-delay MS]\n\
+         \x20   [--video h261|h264|vp8]  (h264/vp8: transcode through ffmpeg)\n\
          \x20 simulation (--isdn sim):\n\
          \x20   [--sim-dial N | --sim-incoming] [--sim-secs 10] [--sim-vcu-at SECS]\n\
          \x20   [--sim-no-hlc] [--expect-fast-update]"
@@ -80,6 +87,10 @@ fn parse_args() -> Args {
         fast_update: FastUpdateVia::Rtcp,
         no_bit_reverse: false,
         trace_bas: false,
+        overlap: false,
+        setup_hlc: false,
+        add_channel_delay_ms: None,
+        video: gateway::config::passthrough,
         sim_dial: Some("600".into()),
         sim_secs: 10,
         sim_vcu_at: Some(5),
@@ -119,6 +130,19 @@ fn parse_args() -> Args {
             }
             "--no-bit-reverse" => a.no_bit_reverse = true,
             "--trace-bas" => a.trace_bas = true,
+            "--overlap" => a.overlap = true,
+            "--setup-hlc" => a.setup_hlc = true,
+            "--add-channel-delay" => {
+                a.add_channel_delay_ms = Some(val().parse().unwrap_or_else(|_| usage()))
+            }
+            "--video" => {
+                a.video = match val().as_str() {
+                    "h261" => gateway::config::passthrough,
+                    "h264" => gateway::config::transcode_h264_vp8,
+                    "vp8" => gateway::config::transcode_vp8_h264,
+                    _ => usage(),
+                }
+            }
             "--sim-dial" => a.sim_dial = Some(val()),
             "--sim-incoming" => a.sim_dial = None,
             "--sim-secs" => a.sim_secs = val().parse().unwrap_or_else(|_| usage()),
@@ -154,11 +178,23 @@ fn gateway_config(a: &Args) -> GatewayConfig {
     cfg.max_channels = a.channels;
     cfg.fast_update_to_ip = a.fast_update;
     cfg.trace_bas = a.trace_bas;
+    cfg.video_pipeline = a.video;
+    cfg.setup_hlc = a.setup_hlc;
+    if let Some(ms) = a.add_channel_delay_ms {
+        cfg.add_channel_delay_ms = ms;
+    }
     cfg
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // SIGTERM too (kill, systemd), so calls are cleared with BYE rather
+    // than left hanging at the far end.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
 }
 
 #[tokio::main]
@@ -230,32 +266,49 @@ async fn main() -> ExitCode {
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(dev) = a.isdn.strip_prefix("misdn:") {
-        use isdn::misdn;
-        let dev = match misdn::find_device(dev) {
+    if a.isdn == "hfcsusb" || a.isdn.starts_with("hfcsusb:") {
+        use isdn::hfcsusb;
+        use isdn::nt::{NtConfig, NtPort};
+        let which = a.isdn.strip_prefix("hfcsusb:");
+        let (dev, model) = match hfcsusb::find(which) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("mISDN device {dev}: {e}");
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        let port = match misdn::MisdnPort::open(
-            dev.id,
-            misdn::MisdnConfig {
+        let chip = match hfcsusb::HfcsUsb::open(
+            &dev,
+            hfcsusb::HfcConfig {
                 reverse_b_bits: !a.no_bit_reverse,
+                ..hfcsusb::HfcConfig::default()
             },
         ) {
-            Ok(p) => p,
+            Ok(c) => c,
             Err(e) => {
-                eprintln!("cannot open mISDN device {:?} in NT mode: {e}", dev.name);
+                eprintln!("cannot open {} at USB {}: {e}", model.name, dev.port);
                 return ExitCode::FAILURE;
             }
         };
-        if let Err(e) = port.hold_layer1(true) {
-            tracing::warn!("cannot hold layer 1 active: {e}");
+        // NtConfig holds layer 1 active (the Vision 600 waits for the
+        // network to activate it) with T1 = 1.6 s.
+        let port = match NtPort::new(chip, NtConfig::default()) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot start the ISDN port: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        tracing::info!("ISDN: {} at USB {} in NT mode", model.name, dev.port);
+        // Terminals such as the Vision 600 send the whole number in SETUP
+        // without Sending Complete. Waiting for more digits would hold
+        // every call (and every added channel) for T302, 15 s, so a number
+        // in SETUP is taken as complete. --overlap waits instead.
+        let mut dss1 = isdn::dss1::Config::default();
+        if !a.overlap {
+            dss1.number_complete = Some(Box::new(|_| true));
         }
-        tracing::info!("ISDN: {:?} in NT mode", dev.name);
-        let gw = match gateway::start(cfg, port, isdn::dss1::Config::default(), sip_bind).await {
+        let gw = match gateway::start(cfg, port, dss1, sip_bind).await {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("cannot start: {e}");

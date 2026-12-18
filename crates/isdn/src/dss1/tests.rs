@@ -304,8 +304,8 @@ fn outgoing_call_and_additional_channel() {
     let (dest, s2) = single(h.sent());
     assert_eq!(
         dest,
-        L2Dest::Link(TE),
-        "second call goes to the terminal that answered"
+        L2Dest::Broadcast,
+        "second call is broadcast too (the Vision 600 rejects it otherwise)"
     );
     assert_eq!(s2.channel_id(), Some(&ChannelId::exclusive(BChannelId::B2)));
     assert_eq!(s2.called().unwrap().digits, "5551");
@@ -341,7 +341,7 @@ fn additional_call_for_terminal_started_session() {
     h.drain();
     h.net.setup_additional(h.now, s).unwrap();
     let (dest, m) = single(h.sent());
-    assert_eq!(dest, L2Dest::Link(TE));
+    assert_eq!(dest, L2Dest::Broadcast);
     assert!(m.bearer().unwrap().is_unrestricted_digital());
     assert_eq!(m.called().unwrap().digits, "6001");
     assert_eq!(m.called().unwrap().presentation, None);

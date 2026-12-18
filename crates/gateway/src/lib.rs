@@ -17,6 +17,7 @@ pub mod config;
 pub mod controller;
 pub mod echo;
 pub mod sim;
+pub mod transcode;
 pub mod video;
 
 pub use config::{FastUpdateVia, GatewayConfig};
