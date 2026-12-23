@@ -317,3 +317,115 @@ fn register_times_out_without_registrar() {
         Some(Event::RegistrationFailed { status: 408 })
     );
 }
+
+/// Set up a call from `a` to `b` and return both handles.
+fn connected(net: &mut Net) -> (sip::CallHandle, sip::CallHandle) {
+    let now = net.now;
+    let ca = net.a.call(now, "200", Some("v=0\r\nOFFER\r\n".into()));
+    let (_, eb) = net.run(Duration::from_millis(10));
+    let cb = incoming(&eb);
+    let now = net.now;
+    net.b.answer(now, cb, "v=0\r\nANSWER\r\n".into());
+    net.run(Duration::from_millis(10));
+    (ca, cb)
+}
+
+#[test]
+fn reinvite_is_answered_by_the_application() {
+    let mut net = Net::new();
+    let (ca, cb) = connected(&mut net);
+    let step = Duration::from_millis(10);
+
+    // Accepted with new SDP. The first INVITE and the 200 get lost.
+    net.drop = vec![net.sent, net.sent + 2];
+    let now = net.now;
+    net.b.reinvite(now, cb, "v=0\r\nMOVED\r\n".into());
+    let (ea, _) = net.run(Duration::from_secs(1));
+    assert_eq!(
+        ea,
+        vec![Event::ReInvite {
+            call: ca,
+            offer: Some("v=0\r\nMOVED\r\n".into())
+        }]
+    );
+    let now = net.now;
+    net.a
+        .answer_reinvite(now, ca, Some("v=0\r\nNEW\r\n".into()));
+    let (ea, eb) = net.run(Duration::from_secs(40));
+    assert!(ea.is_empty(), "{ea:?}\n{}", net.log.join("\n"));
+    assert_eq!(
+        eb,
+        vec![Event::RemoteSdp {
+            call: cb,
+            sdp: "v=0\r\nNEW\r\n".into()
+        }]
+    );
+
+    // Refused: the call stays up.
+    let now = net.now;
+    net.b.reinvite(now, cb, "v=0\r\nODD\r\n".into());
+    net.run(step);
+    net.a.reject_reinvite(ca, 488);
+    let (_, eb) = net.run(Duration::from_secs(40));
+    assert_eq!(
+        eb,
+        vec![Event::ReInviteRefused {
+            call: cb,
+            status: 488
+        }]
+    );
+
+    // Without an offer: ours goes out in the 200.
+    let now = net.now;
+    net.b.reinvite(now, cb, String::new());
+    let (ea, _) = net.run(step);
+    assert_eq!(
+        ea,
+        vec![Event::ReInvite {
+            call: ca,
+            offer: None
+        }]
+    );
+    let now = net.now;
+    net.a.answer_reinvite(now, ca, None);
+    let (_, eb) = net.run(step);
+    assert!(
+        matches!(&eb[..], [Event::RemoteSdp { sdp, .. }] if sdp.contains("NEW")),
+        "{eb:?}"
+    );
+
+    // Hung up before the answer: the INVITE gets 487.
+    let now = net.now;
+    net.b.reinvite(now, cb, "v=0\r\nLATE\r\n".into());
+    net.run(step);
+    let now = net.now;
+    net.b.hangup(now, cb);
+    let (ea, _) = net.run(Duration::from_secs(40));
+    assert_eq!(
+        ea,
+        vec![Event::Hangup {
+            call: ca,
+            by_remote: true
+        }]
+    );
+    assert!(net.log.iter().any(|l| l.contains("SIP/2.0 487")));
+}
+
+/// Asterisk's `qualify` marks a contact unreachable without this.
+#[test]
+fn answers_options() {
+    let mut ua = UserAgent::new(cfg("100", "10.0.0.1:5060", "10.0.0.9:5060"));
+    let mut m = Message::request("OPTIONS", "sip:100@10.0.0.1:5060");
+    m.add_header("Via", "SIP/2.0/UDP 10.0.0.9:5060;rport;branch=z9hG4bKq1");
+    m.add_header("From", "<sip:pbx.test>;tag=1");
+    m.add_header("To", "<sip:100@10.0.0.1>");
+    m.add_header("Call-ID", "qualify-1");
+    m.add_header("CSeq", "1 OPTIONS");
+    let from: SocketAddr = "10.0.0.9:5060".parse().unwrap();
+    ua.handle_datagram(Instant::now(), from, &m.to_bytes());
+    let t = ua.poll_transmit().unwrap();
+    let r = Message::parse(&t.data).unwrap();
+    assert_eq!((t.dest, r.status()), (from, Some(200)));
+    assert_eq!(r.top_branch().as_deref(), Some("z9hG4bKq1"));
+    assert!(r.header("Allow").unwrap().contains("INVITE"));
+}

@@ -30,6 +30,15 @@ pub struct VideoPacket {
     pub payload: Vec<u8>,
 }
 
+/// What a [`VideoPipeline`] has to say between packets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Poll {
+    /// The H.261 bits handed over end on a picture boundary.
+    pub boundary: bool,
+    /// The pipeline needs a full picture from the IP side.
+    pub keyframe_from_ip: bool,
+}
+
 /// Converts between the Vision's H.261 bitstream and RTP video.
 pub trait VideoPipeline: Send {
     /// Video codecs to offer and accept in SDP, best first.
@@ -55,6 +64,13 @@ pub trait VideoPipeline: Send {
     /// boundary, so the line can be padded and the picture sent at once.
     fn ip_to_isdn(&mut self, pkt: &RtpPacket, out: &mut BitBuf) -> bool;
 
+    /// Called every 10 ms. A pipeline that works in the background hands
+    /// over what is ready: packets for the IP side in `to_ip`, H.261 bits
+    /// for the Vision in `to_isdn`.
+    fn poll(&mut self, _to_ip: &mut Vec<VideoPacket>, _to_isdn: &mut BitBuf) -> Poll {
+        Poll::default()
+    }
+
     /// The IP far end asked for a full picture. Return true if the request
     /// should go on to the Vision as an H.230 fast update (VCU); a
     /// transcoder answers it with its own encoder and returns false.
@@ -76,6 +92,8 @@ pub const MAX_RTP_PAYLOAD: usize = 1200;
 pub struct H261Passthrough {
     packetizer: Packetizer,
     depacketizer: Depacketizer,
+    /// The RTP source `depacketizer` follows.
+    ssrc: Option<u32>,
     /// TR of the last picture and its unwrapped timestamp.
     last_tr: Option<u8>,
     timestamp: u32,
@@ -92,6 +110,7 @@ impl H261Passthrough {
         H261Passthrough {
             packetizer: Packetizer::new(MAX_RTP_PAYLOAD),
             depacketizer: Depacketizer::new(),
+            ssrc: None,
             last_tr: None,
             timestamp: 0,
         }
@@ -132,6 +151,12 @@ impl VideoPipeline for H261Passthrough {
     }
 
     fn ip_to_isdn(&mut self, pkt: &RtpPacket, out: &mut BitBuf) -> bool {
+        if self.ssrc.replace(pkt.ssrc).is_some_and(|s| s != pkt.ssrc) {
+            // Another sender, after a transfer or a re-INVITE. Its
+            // sequence numbers start afresh, and a depacketizer still
+            // following the old ones could take them all for stale.
+            self.depacketizer = Depacketizer::new();
+        }
         self.depacketizer.push(pkt.sequence, &pkt.payload);
         for e in self.depacketizer.take_events() {
             match e {
@@ -255,8 +280,27 @@ impl VideoBridge {
         self.stats.rtp_packets_in += 1;
         let mut bits = BitBuf::new();
         let boundary = self.pipeline.ip_to_isdn(pkt, &mut bits);
+        self.queue_for_isdn(&mut bits, boundary)
+    }
+
+    /// Fetches what the pipeline made in the background. Call it every
+    /// frame time. Returns packets for the IP side, and whether to ask
+    /// there for a full picture.
+    pub fn poll(&mut self) -> (Vec<VideoPacket>, bool) {
+        let (mut to_ip, mut bits) = (Vec::new(), BitBuf::new());
+        let p = self.pipeline.poll(&mut to_ip, &mut bits);
+        self.stats.rtp_packets_out += to_ip.len() as u64;
+        let mut keyframe = p.keyframe_from_ip;
+        if !bits.is_empty() && self.queue_for_isdn(&mut bits, p.boundary) {
+            keyframe |= self.pipeline.isdn_wants_keyframe();
+        }
+        (to_ip, keyframe)
+    }
+
+    /// Queues H.261 for the line. Returns true if the queue overflowed.
+    fn queue_for_isdn(&mut self, bits: &mut BitBuf, boundary: bool) -> bool {
         self.stats.h261_bits_to_isdn += bits.len() as u64;
-        self.fec_tx.push_data(&mut bits);
+        self.fec_tx.push_data(bits);
         if boundary {
             // Push the picture out now only if that is cheap: about one
             // frame's worth of stuffing, which happens for roughly one

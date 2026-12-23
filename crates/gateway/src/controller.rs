@@ -31,6 +31,11 @@
 //! answers the INVITE. The gateway is then the calling H.320 terminal, so
 //! H.242 asks for the second channel and the gateway places it.
 //!
+//! A re-INVITE during a call may move the SIP side's media (Asterisk's
+//! direct media does), change its codecs, hold it, and drop or bring back
+//! video. The ISDN call goes on; if what the gateway can receive changes,
+//! H.242 tells the Vision with a new capability set.
+//!
 //! One call at a time: a basic-rate port has two B-channels, which one
 //! 128K call takes. Further calls get busy.
 
@@ -47,13 +52,13 @@ use isdn::dss1::{self, CallId, SessionId, SetupParams};
 use isdn::port::{BChannelId, BChannelRx, BChannelTx, IsdnPort};
 use isdn::q931::{cause_value as cv, Cause, Hlc};
 use sip::media::{Kind, MediaEvent, MediaSession, MediaSockets};
-use sip::sdp::{self, MediaConfig, Negotiated, SessionDescription};
+use sip::sdp::{self, LocalMedia, Negotiated, SessionDescription, Stream};
 use sip::ua::CallHandle;
 use sip::Endpoint;
 use tokio::sync::mpsc;
 
 use crate::audio_bridge::{AudioBridge, AudioStats, IpAudio, TS_PER_PACKET};
-use crate::config::{h261_caps_from_fmtp, local_caps, FastUpdateVia, GatewayConfig};
+use crate::config::{local_caps, FastUpdateVia, GatewayConfig};
 use crate::video::{VideoBridge, VideoPacket, VideoStats};
 
 /// Fast update requests closer together than this are merged.
@@ -75,6 +80,8 @@ pub struct GatewayStats {
     /// Fast update requests from the SIP side, by RTCP and by SIP INFO.
     pub keyframe_from_ip_rtcp: u64,
     pub keyframe_from_ip_info: u64,
+    /// Times a re-INVITE changed the media.
+    pub renegotiations: u64,
     /// H.230 fast update requests sent to the Vision.
     pub vcu_to_isdn: u64,
     pub frames_sent: u64,
@@ -129,6 +136,9 @@ struct Call<P: IsdnPort> {
     alerted: bool,
     sockets: Option<MediaSockets>,
     neg: Option<Negotiated>,
+    /// Our RTP ports, and the SDP we sent last.
+    local: Option<LocalMedia>,
+    our_sdp: Option<SessionDescription>,
     /// SIP to Vision: the SDP answer, sent once the Vision answers.
     answer_sdp: Option<String>,
     media: Option<MediaSession>,
@@ -187,6 +197,23 @@ fn cause_for_sip_status(status: u16) -> u8 {
     }
 }
 
+fn describe(neg: &Negotiated) -> String {
+    let one = |s: &Option<Stream>| match s {
+        None => "none".to_string(),
+        Some(s) => format!(
+            "{} with {} ({:?}{})",
+            s.codec.encoding(),
+            s.remote_rtp,
+            s.direction,
+            s.fmtp
+                .as_ref()
+                .map(|f| format!(", {f}"))
+                .unwrap_or_default()
+        ),
+    };
+    format!("audio {}, video {}", one(&neg.audio), one(&neg.video))
+}
+
 fn user_part(from: &str) -> Option<String> {
     let s = from.split("sip:").nth(1)?;
     let user = s.split(['@', '>', ';']).next()?;
@@ -223,15 +250,6 @@ impl<P: IsdnPort> Gateway<P> {
 
     pub fn stats(&self) -> SharedStats {
         self.stats.clone()
-    }
-
-    fn media_config(&self, pipeline_codecs: Vec<sip::Codec>) -> MediaConfig {
-        MediaConfig {
-            audio: self.cfg.audio_codecs.clone(),
-            video: pipeline_codecs,
-            telephone_event: false,
-            ..MediaConfig::default()
-        }
     }
 
     /// Runs until `shutdown` completes or the ISDN driver stops.
@@ -363,6 +381,8 @@ impl<P: IsdnPort> Gateway<P> {
             alerted: false,
             sockets: None,
             neg: None,
+            local: None,
+            our_sdp: None,
             answer_sdp: None,
             media: None,
             media_rx: None,
@@ -478,9 +498,11 @@ impl<P: IsdnPort> Gateway<P> {
                 return;
             }
         };
-        let mcfg = self.media_config(c.video.pipeline().ip_codecs());
+        let mcfg = self.cfg.media(c.video.pipeline().ip_codecs());
         let offer = sdp::offer(&mcfg, &local, c.gen, 1);
         c.sockets = Some(sockets);
+        c.local = Some(local);
+        c.our_sdp = Some(offer.clone());
         c.sip = self.sip.call(&target, Some(offer.to_text())).await;
         tracing::info!("SIP: calling {target} for the Vision");
         if c.sip.is_none() {
@@ -526,6 +548,7 @@ impl<P: IsdnPort> Gateway<P> {
         else {
             return;
         };
+        let video_caps = c.neg.as_ref().and_then(|n| self.cfg.video_caps(n));
         let gen = c.gen;
         let needs_open = c.chans[ch].as_ref().unwrap().tx.is_none();
         let (tx, reader) = if needs_open {
@@ -547,14 +570,6 @@ impl<P: IsdnPort> Gateway<P> {
             }
         }
         if ch == 0 {
-            let video_caps = c.neg.as_ref().and_then(|n| n.video.as_ref()).map(|v| {
-                if v.codec == sip::Codec::H261 {
-                    h261_caps_from_fmtp(v.fmtp.as_deref())
-                } else {
-                    // A transcoder takes any H.261 the Vision sends.
-                    h261_caps_from_fmtp(Some("CIF=1;QCIF=1"))
-                }
-            });
             let role = match c.origin {
                 Origin::Isdn => Role::Callee,
                 Origin::Sip => Role::Caller,
@@ -667,16 +682,111 @@ impl<P: IsdnPort> Gateway<P> {
                     self.end_call("SIP hangup").await;
                 }
             }
+            E::ReInvite { call, offer } => self.on_reinvite(call, offer).await,
             E::RemoteSdp { call, sdp } => {
-                // TODO: follow re-INVITEs that move media or change codecs.
-                tracing::info!("SIP: {call:?} sent new SDP (not acted on):\n{sdp}");
+                // The answer to an offer of ours in a re-INVITE's 200.
+                let Some(c) = self.call.as_mut().filter(|c| c.sip == Some(call)) else {
+                    return;
+                };
+                let mcfg = self.cfg.media(c.video.pipeline().ip_codecs());
+                match SessionDescription::parse(&sdp).and_then(|a| sdp::accept_answer(&mcfg, &a)) {
+                    Ok(neg) => self.renegotiated(neg).await,
+                    Err(e) => tracing::warn!("SIP: unusable answer, media goes on as it was: {e}"),
+                }
             }
+            E::ReInviteRefused { .. } => {} // we send none
             E::VideoUpdateRequested { call } => {
                 if self.call.as_ref().and_then(|c| c.sip) == Some(call) {
                     tracing::info!("SIP: picture update requested by SIP INFO");
                     bump(&self.stats, |s| s.keyframe_from_ip_info += 1);
                     self.ip_wants_keyframe();
                 }
+            }
+        }
+    }
+
+    /// The far end wants to change the media of the call.
+    async fn on_reinvite(&mut self, handle: CallHandle, offer: Option<String>) {
+        let Some(c) = self.call.as_mut().filter(|c| c.sip == Some(handle)) else {
+            self.sip.reject_reinvite(handle, 488);
+            return;
+        };
+        let (Some(local), Some(last), Some(neg)) = (c.local, c.our_sdp.as_ref(), c.neg.as_ref())
+        else {
+            self.sip.answer_reinvite(handle, None);
+            return;
+        };
+        let mcfg = self.cfg.media(c.video.pipeline().ip_codecs());
+        let Some(offer) = offer else {
+            let ours = sdp::offer_again(&mcfg, &local, last);
+            self.sip.answer_reinvite(handle, Some(ours.to_text()));
+            c.our_sdp = Some(ours);
+            return;
+        };
+        let answer = SessionDescription::parse(&offer)
+            .and_then(|o| sdp::answer_again(&o, &mcfg, &local, neg, last));
+        match answer {
+            Ok((ours, neg)) => {
+                self.sip.answer_reinvite(handle, Some(ours.to_text()));
+                c.our_sdp = Some(ours);
+                self.renegotiated(neg).await;
+            }
+            Err(e) => {
+                tracing::warn!("SIP: refusing a re-INVITE, media goes on as it was: {e}");
+                self.sip.reject_reinvite(handle, 488);
+            }
+        }
+    }
+
+    /// Moves a running call's media to what was just agreed.
+    async fn renegotiated(&mut self, new: Negotiated) {
+        let Some(c) = self.call.as_mut() else {
+            return;
+        };
+        let old = c.neg.replace(new.clone()).unwrap_or_default();
+        if old == new {
+            tracing::debug!("SIP: re-INVITE changes nothing");
+            return;
+        }
+        tracing::info!("SIP: media changed: {}", describe(&new));
+        bump(&self.stats, |s| s.renegotiations += 1);
+        if let Some(m) = &c.media {
+            m.reconfigure(&new);
+        }
+        if let Some(ip) = new
+            .audio
+            .as_ref()
+            .and_then(|s| IpAudio::from_codec(s.codec))
+        {
+            if ip != c.audio.ip_codec() {
+                c.audio.change_ip_codec(ip);
+                // The marker bit tells the far end's jitter buffer.
+                c.audio_started = false;
+            }
+        }
+        let caps = self.cfg.video_caps(&new);
+        if caps != self.cfg.video_caps(&old) {
+            if let Some(link) = c.link.as_mut() {
+                let caps = local_caps(caps, self.cfg.max_channels);
+                tracing::info!("H.242: we can now receive {caps:?}");
+                link.control_mut().set_capabilities(caps);
+            }
+        }
+        let Some(v) = &new.video else {
+            return;
+        };
+        let format = |s: &Stream| (s.codec, s.fmtp.clone());
+        if old.video.as_ref().map(format) != Some(format(v)) {
+            c.video.pipeline().negotiated(v.codec, v.fmtp.as_deref());
+        }
+        // Whoever watches or sends now starts in the middle of the
+        // pictures: ask both ends for a full one.
+        let place = |s: &Stream| (s.codec, s.remote_rtp, s.wants_media());
+        if old.video.as_ref().map(place) != Some(place(v)) {
+            let to_isdn = c.tx_video_on;
+            self.ip_wants_keyframe();
+            if to_isdn {
+                self.request_keyframe_from_ip().await;
             }
         }
     }
@@ -702,7 +812,7 @@ impl<P: IsdnPort> Gateway<P> {
             self.sip.reject(handle, 503);
             return;
         };
-        let mcfg = self.media_config(c.video.pipeline().ip_codecs());
+        let mcfg = self.cfg.media(c.video.pipeline().ip_codecs());
         let (answer, neg) = match sdp::answer(&offer, &mcfg, &local, c.gen) {
             Ok(x) => x,
             Err(e) => {
@@ -714,6 +824,8 @@ impl<P: IsdnPort> Gateway<P> {
         c.sockets = Some(sockets);
         c.neg = Some(neg);
         c.answer_sdp = Some(answer.to_text());
+        c.local = Some(local);
+        c.our_sdp = Some(answer);
         let mut params = SetupParams::h320(
             self.cfg.terminal_number.as_deref(),
             user_part(from).as_deref(),
@@ -749,12 +861,7 @@ impl<P: IsdnPort> Gateway<P> {
         if c.sip != Some(handle) {
             return;
         }
-        let mcfg = MediaConfig {
-            audio: self.cfg.audio_codecs.clone(),
-            video: c.video.pipeline().ip_codecs(),
-            telephone_event: false,
-            ..MediaConfig::default()
-        };
+        let mcfg = self.cfg.media(c.video.pipeline().ip_codecs());
         let neg = sdp
             .as_deref()
             .ok_or_else(|| sip::sdp::SdpError("answer without SDP".into()))
@@ -791,13 +898,7 @@ impl<P: IsdnPort> Gateway<P> {
             return;
         };
         c.sip_up = true;
-        tracing::info!(
-            "SIP: media up: audio {:?}, video {:?}",
-            neg.audio.as_ref().map(|s| (s.codec, s.remote_rtp)),
-            neg.video
-                .as_ref()
-                .map(|s| (s.codec, s.remote_rtp, s.fmtp.clone()))
-        );
+        tracing::info!("SIP: media up: {}", describe(&neg));
         let ip = neg
             .audio
             .as_ref()
@@ -964,6 +1065,18 @@ impl<P: IsdnPort> Gateway<P> {
 
     /// Sends the next 10 ms of frames on every connected channel.
     async fn send_frame(&mut self) {
+        let Some(c) = self.call.as_mut() else {
+            return;
+        };
+        let (packets, keyframe) = c.video.poll();
+        if let Some(media) = &c.media {
+            for p in packets {
+                let _ = media.send_video(p.timestamp, p.marker, p.payload).await;
+            }
+        }
+        if keyframe && c.tx_video_on {
+            self.request_keyframe_from_ip().await;
+        }
         let Some(c) = self.call.as_mut() else {
             return;
         };

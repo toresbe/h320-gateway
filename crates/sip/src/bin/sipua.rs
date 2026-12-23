@@ -378,6 +378,7 @@ async fn main() -> ExitCode {
                     tracing::info!("busy: rejecting a second call");
                     ep.reject(call, 486);
                 }
+                Some(Event::ReInvite { call, .. }) => ep.answer_reinvite(call, None),
                 Some(e) => tracing::info!("{e:?}"),
                 None => break,
             },

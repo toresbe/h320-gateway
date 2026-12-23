@@ -9,7 +9,8 @@
 //!   [`fec::Encoder`] adds it, inserting fill frames when no video is ready.
 //! * On the IP side, H.261 travels in RTP with the 4-byte payload header of
 //!   RFC 4587. [`rtp::Packetizer`] cuts the raw bitstream into payloads at
-//!   GOB start codes. [`rtp::Depacketizer`] joins payloads back into a
+//!   GOB start codes, and between macroblocks (found by [`mb`]) where a GOB
+//!   is too big for one packet. [`rtp::Depacketizer`] joins payloads back into a
 //!   bitstream and resynchronises after packet loss.
 //!
 //! Bit order: the first bit sent is the most significant bit of a byte,
@@ -20,6 +21,7 @@
 pub mod bch;
 pub mod bits;
 pub mod fec;
+pub mod mb;
 pub mod rtp;
 
 pub use bits::BitBuf;

@@ -275,7 +275,51 @@ fn redoes_exchange_after_losing_framing() {
         .callee
         .events
         .contains(&Event::Fault(Fault::AlignmentLost(0))));
-    assert!(call.run_until(1500, settled));
+    assert!(call.run_until(1500, |c| modes_are(c, TWO_B_VIDEO)));
+}
+
+/// H.242 §10.1.1: after T3 the gateway forces mode 0 (§9.3) before it
+/// starts over, and both ends get back to 2B with video.
+#[test]
+fn forces_mode_0_after_losing_framing() {
+    for delay in [3, 160] {
+        let mut call = vision_calls_gateway(delay);
+        assert!(call.run_until(800, |c| modes_are(c, TWO_B_VIDEO)));
+        let before = sent_bas(&call.callee, 0).len();
+        call.set_error_rate(0, 500_000);
+        call.run(130);
+        call.set_error_rate(0, 0);
+        // The Vision is driven down to mode 0F on one channel...
+        assert!(
+            call.run_until(400, |c| modes_are(c, Mode::INITIAL)),
+            "vision {:?}, gateway {:?}",
+            call.caller.link.control().tx_mode(),
+            call.callee.link.control().tx_mode()
+        );
+        // ... and comes back, over the same two channels.
+        assert!(call.run_until(800, |c| modes_are(c, TWO_B_VIDEO)));
+        call.run(60);
+        assert!(media_ok(&call.callee, TWO_B_VIDEO, 20));
+        assert!(!call.callee.events.contains(&Event::DropChannel(1)));
+
+        // Sequence B, then the reduced set between two markers.
+        let sent = &sent_bas(&call.callee, 0)[before..];
+        let mark = sent
+            .iter()
+            .position(|&c| c == h242::codes::CAP_MARK)
+            .unwrap();
+        assert!(sent[..mark].contains(&h242::codes::AUDIO_ALAW_0F));
+        assert!(sent[..mark].contains(&h242::codes::VIDEO_OFF));
+        assert_eq!(
+            sent[mark..mark + 4],
+            [
+                h242::codes::CAP_MARK,
+                h242::codes::CAP_ALAW,
+                h242::codes::cap_channels(1),
+                h242::codes::CAP_MARK,
+            ]
+        );
+    }
 }
 
 #[test]

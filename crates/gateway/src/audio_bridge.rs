@@ -27,6 +27,8 @@ use std::collections::VecDeque;
 use audio::{alaw, g722, g728};
 use h242::AudioMode;
 
+use crate::resample::{Down2, Up2};
+
 /// Octets per H.221 frame time (10 ms), on both sides.
 pub const OCTETS_PER_FRAME: usize = 80;
 /// Octets per 20 ms RTP packet.
@@ -92,50 +94,30 @@ fn is_direct(mode: AudioMode, ip: IpAudio) -> bool {
     )
 }
 
-/// 8 to 16 kHz by linear interpolation.
-///
-/// TODO: a proper half-band filter. Linear interpolation leaves images
-/// above 4 kHz at about -10 dB; fine for a first version, audible on
-/// wideband far ends.
-#[derive(Debug, Clone, Default)]
-struct Up2 {
-    last: i16,
-}
-
-impl Up2 {
-    fn run(&mut self, input: &[i16], out: &mut Vec<i16>) {
-        for &x in input {
-            out.push(((i32::from(self.last) + i32::from(x)) / 2) as i16);
-            out.push(x);
-            self.last = x;
-        }
-    }
-}
-
-/// 16 to 8 kHz by averaging pairs (a crude low-pass; see [`Up2`]).
-fn down2(input: &[i16], out: &mut Vec<i16>) {
-    for p in input.as_chunks::<2>().0 {
-        out.push(((i32::from(p[0]) + i32::from(p[1])) / 2) as i16);
-    }
-}
-
 /// A frame of G.728 that only repeats a 4-octet pattern: the Vision's
 /// filler while its encoder starts, never real speech.
 fn is_g728_filler(audio: &[u8; OCTETS_PER_FRAME]) -> bool {
     audio.iter().enumerate().all(|(i, &o)| o == audio[i % 4])
 }
 
-fn resample(input: Vec<i16>, from: u32, to: u32, up: &mut Up2) -> Vec<i16> {
-    if from == to {
-        return input;
+/// Converts between the two rates in use, 8 and 16 kHz.
+#[derive(Debug, Clone, Default)]
+struct Resampler {
+    up: Up2,
+    down: Down2,
+}
+
+impl Resampler {
+    fn run(&mut self, input: Vec<i16>, from: u32, to: u32) -> Vec<i16> {
+        if from == to {
+            return input;
+        }
+        if from < to {
+            self.up.run(&input)
+        } else {
+            self.down.run(&input)
+        }
     }
-    let mut out = Vec::with_capacity(input.len() * 2);
-    if from < to {
-        up.run(&input, &mut out);
-    } else {
-        down2(&input, &mut out);
-    }
-    out
 }
 
 /// Codec state for one direction of transcoding. Rebuilt whenever the
@@ -148,7 +130,7 @@ pub(crate) struct Transcode {
     g722_enc: g722::Encoder,
     ip_g722_dec: g722::Decoder,
     ip_g722_enc: g722::Encoder,
-    up: Up2,
+    resampler: Resampler,
 }
 
 impl Transcode {
@@ -161,7 +143,7 @@ impl Transcode {
             g722_enc: g722::Encoder::new(),
             ip_g722_dec: g722::Decoder::new(g722::Rate::K64),
             ip_g722_enc: g722::Encoder::new(),
-            up: Up2::default(),
+            resampler: Resampler::default(),
         }
     }
 
@@ -278,6 +260,14 @@ impl AudioBridge {
         self.ip
     }
 
+    /// The SIP side switched codec during the call.
+    pub fn change_ip_codec(&mut self, ip: IpAudio) {
+        *self = AudioBridge {
+            stats: self.stats,
+            ..AudioBridge::new(ip)
+        };
+    }
+
     /// One received H.221 frame's audio, in the Vision's current mode.
     pub fn isdn_rx(&mut self, mode: AudioMode, audio: &[u8; OCTETS_PER_FRAME]) {
         self.stats.isdn_frames_in += 1;
@@ -308,7 +298,7 @@ impl AudioBridge {
             return;
         }
         let pcm = t.isdn_to_linear(audio);
-        let pcm = resample(pcm, mode_rate(mode), self.ip.sample_rate(), &mut t.up);
+        let pcm = t.resampler.run(pcm, mode_rate(mode), self.ip.sample_rate());
         t.linear_to_ip(self.ip, &pcm, &mut self.to_ip);
     }
 
@@ -388,7 +378,7 @@ impl AudioBridge {
             Some(o) => t.ip_to_linear(self.ip, o),
             None => vec![0; OCTETS_PER_FRAME * self.ip.sample_rate() as usize / 8000],
         };
-        let pcm = resample(pcm, self.ip.sample_rate(), mode_rate(mode), &mut t.up);
+        let pcm = t.resampler.run(pcm, self.ip.sample_rate(), mode_rate(mode));
         t.linear_to_isdn(&pcm)
     }
 }

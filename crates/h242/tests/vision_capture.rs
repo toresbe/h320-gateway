@@ -25,6 +25,35 @@ fn audio_is_unsettled_until_the_mode_command_after_the_capabilities() {
     assert!(media[first..].iter().all(|m| m.settled));
 }
 
+/// The capture settles what the text of H.221 leaves to interpretation.
+#[test]
+fn real_framing_and_capabilities() {
+    use h221::{Receiver, RxEvent};
+    let mut rx = Receiver::new();
+    rx.push(CAPTURE);
+    let mut bas = 0;
+    for e in rx.drain() {
+        match e {
+            RxEvent::Bas { corrected, .. } => {
+                assert_eq!(corrected, 0);
+                bas += 1;
+            }
+            // The Vision does not use CRC-4 (all C bits are 1), so there
+            // is nothing to check.
+            RxEvent::Crc { .. } => panic!("CRC-4 checked"),
+            _ => {}
+        }
+    }
+    assert!(bas > 390, "only {bas} BAS codes");
+
+    let mut link = Link::new(Config::new(Role::Caller, vision600_caps()));
+    link.push_rx(0, CAPTURE);
+    assert_eq!(
+        link.control().remote_capabilities(),
+        Some(&vision600_caps())
+    );
+}
+
 #[test]
 fn a_later_capability_set_unsettles_audio_until_the_next_audio_command() {
     // Two links back to back: "far" stands in for the Vision.

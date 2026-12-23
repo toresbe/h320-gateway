@@ -13,6 +13,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sip::media::{Kind, MediaEvent, MediaSockets};
 use sip::sdp::{self, MediaConfig, Negotiated, SessionDescription};
@@ -27,6 +28,18 @@ pub struct EchoStats {
     pub keyframe_rtcp_rx: u64,
     pub keyframe_info_rx: u64,
     pub info_sent: u64,
+    /// Media received after a re-INVITE moved it ([`start_moving`]).
+    pub audio_rx_moved: u64,
+    pub video_rx_moved: u64,
+}
+
+/// A re-INVITE during the call, as Asterisk sends for direct media or
+/// after a transfer: other ports, one audio codec.
+#[derive(Debug, Clone, Copy)]
+pub struct Move {
+    /// This long after the call is answered.
+    pub at: Duration,
+    pub audio: sip::Codec,
 }
 
 fn ua_config(user: &str, local: SocketAddr, gateway: SocketAddr) -> UaConfig {
@@ -59,19 +72,45 @@ async fn echo_call(
     sockets: MediaSockets,
     neg: &Negotiated,
     st: &Mutex<EchoStats>,
+    moves: Option<Move>,
 ) -> bool {
     st.lock().unwrap().calls += 1;
-    let (media, mut mev) = sockets.start(neg, "echo@test");
+    let ip = ep.local_addr().ip();
+    let (mut media, mut mev) = sockets.start(neg, "echo@test");
     let mut video_seen = false;
+    let mut moving = None;
+    let mut moved = false;
+    let move_at = tokio::time::sleep(moves.map_or(Duration::MAX, |m| m.at));
+    tokio::pin!(move_at);
+    let mcfg = MediaConfig {
+        audio: moves.iter().map(|m| m.audio).collect(),
+        ..media_config()
+    };
     let alive = loop {
         tokio::select! {
+            _ = &mut move_at, if moves.is_some() && moving.is_none() && !moved => {
+                let s = MediaSockets::bind(ip, ip, 41000..41100, true)
+                    .await
+                    .expect("free ports");
+                let offer = sdp::offer(&mcfg, &s.local().unwrap(), 1, 2);
+                ep.reinvite(call, offer.to_text());
+                moving = Some(s);
+            }
             m = mev.recv() => match m {
                 Some(MediaEvent::Rtp(Kind::Audio, p)) => {
-                    st.lock().unwrap().audio_rx += 1;
+                    {
+                        let mut s = st.lock().unwrap();
+                        s.audio_rx += 1;
+                        s.audio_rx_moved += u64::from(moved);
+                    }
                     let _ = media.send_audio(p.timestamp, p.marker, p.payload).await;
                 }
                 Some(MediaEvent::Rtp(Kind::Video, p)) => {
-                    st.lock().unwrap().video_rx += 1;
+                    {
+                        let mut s = st.lock().unwrap();
+                        s.video_rx += 1;
+                        s.video_rx_moved += u64::from(moved);
+                    }
                     if !video_seen {
                         video_seen = true;
                         ep.request_video_update(call);
@@ -93,6 +132,15 @@ async fn echo_call(
                 Some(Event::VideoUpdateRequested { .. }) => {
                     st.lock().unwrap().keyframe_info_rx += 1;
                 }
+                Some(Event::RemoteSdp { sdp, .. }) => {
+                    let neg = SessionDescription::parse(&sdp)
+                        .and_then(|a| sdp::accept_answer(&mcfg, &a))
+                        .expect("usable answer to a re-INVITE");
+                    if let Some(s) = moving.take() {
+                        (media, mev) = s.start(&neg, "echo@test");
+                        moved = true;
+                    }
+                }
                 Some(_) => {}
                 None => break false,
             },
@@ -106,6 +154,15 @@ async fn echo_call(
 pub async fn start(
     local: SocketAddr,
     gateway: SocketAddr,
+) -> std::io::Result<Arc<Mutex<EchoStats>>> {
+    start_moving(local, gateway, None).await
+}
+
+/// Like [`start`], but moves its media during every call.
+pub async fn start_moving(
+    local: SocketAddr,
+    gateway: SocketAddr,
+    moves: Option<Move>,
 ) -> std::io::Result<Arc<Mutex<EchoStats>>> {
     let (ep, mut events) = Endpoint::start(ua_config("600", local, gateway), local).await?;
     let stats = Arc::new(Mutex::new(EchoStats::default()));
@@ -131,7 +188,7 @@ pub async fn start(
                 continue;
             };
             ep.answer(call, answer.to_text());
-            if !echo_call(&ep, &mut events, call, sockets, &neg, &st).await {
+            if !echo_call(&ep, &mut events, call, sockets, &neg, &st, moves).await {
                 return;
             }
         }
@@ -168,7 +225,7 @@ pub async fn call(
             None => return Err(std::io::Error::other("endpoint stopped")),
         }
     };
-    echo_call(&ep, &mut events, call, sockets, &neg, &st).await;
+    echo_call(&ep, &mut events, call, sockets, &neg, &st, None).await;
     let s = *st.lock().unwrap();
     Ok(s)
 }

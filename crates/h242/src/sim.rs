@@ -10,16 +10,15 @@
 use std::collections::VecDeque;
 
 use h221::bits::Frame;
-use h221::OCTETS_PER_FRAME;
+use h221::{BasCode, OCTETS_PER_FRAME};
 
 use crate::caps::{AudioCaps, CapabilitySet, H261Caps};
 use crate::control::{Config, Event, Role};
 use crate::link::{Link, RxMedia};
 
-/// A guess at the Tandberg Vision 600's capabilities.
-///
-/// SPEC-CHECK: unverified. Replace with the set logged from the first call
-/// with the real terminal.
+/// The Tandberg Vision 600's capabilities, as a real one sent them (see
+/// `tests/vision_capture.rs`). `other` holds the low-speed data rates it can
+/// receive, which this crate does not use.
 pub fn vision600_caps() -> CapabilitySet {
     CapabilitySet {
         audio: AudioCaps {
@@ -31,9 +30,14 @@ pub fn vision600_caps() -> CapabilitySet {
         },
         channels: 2,
         h261: Some(H261Caps {
-            qcif_mpi: 1,
+            qcif_mpi: 2,
             cif_mpi: Some(2),
         }),
+        other: vec![
+            BasCode::new(0b101, 5),
+            BasCode::new(0b101, 8),
+            BasCode::new(0b101, 10),
+        ],
         ..CapabilitySet::default()
     }
 }
@@ -87,7 +91,7 @@ impl SimTerminal {
         }
     }
 
-    /// A terminal with the guessed Vision 600 capabilities.
+    /// A terminal with the Vision 600's capabilities.
     pub fn vision600(role: Role) -> Self {
         Self::new("vision600", Config::new(role, vision600_caps()))
     }

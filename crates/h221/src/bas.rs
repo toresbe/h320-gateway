@@ -81,8 +81,8 @@ impl std::fmt::Debug for BasCode {
     }
 }
 
-/// Known codes. Values come from ETS 300 144 §10 as extracted so far.
-/// SPEC-CHECK: confirm each against the full tables before relying on it.
+/// The codes this crate acts on itself. Values checked against Table A.1
+/// of H.221 (03/2009).
 pub mod codes {
     use super::BasCode;
 
@@ -122,9 +122,10 @@ fn poly_mod(mut poly: u16) -> u8 {
 
 /// The 8 check bits for `code`, p0 most significant.
 ///
-/// SPEC-CHECK: the mapping of b0..b7 and p0..p7 onto polynomial degrees is
-/// assumed (b0 = x^15, p0 = x^7). The code's distance does not depend on it,
-/// but interworking with real terminals does.
+/// b0..b7 are x^15..x^8 and p0..p7 are x^7..x^0. The code's distance does
+/// not depend on that, but interworking does: every BAS code in a capture
+/// from a real Vision 600 checks out without a single corrected bit
+/// (`h242/tests/vision_capture.rs`).
 pub fn check_bits(code: BasCode) -> u8 {
     poly_mod(u16::from(code.0) << 8)
 }

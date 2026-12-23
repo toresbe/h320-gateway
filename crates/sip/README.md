@@ -20,9 +20,10 @@ The `sipua` binary is a test endpoint for the [Asterisk rig](../../rig/README.md
 
 The UA talks to exactly one peer, Asterisk, over UDP. Every request goes to
 the configured proxy address and responses go back to where requests came
-from. There is no DNS, TCP, TLS, SRTP or ICE. A re-INVITE is answered with
-the gateway's existing SDP, so codecs cannot change mid-call (marked
-`SPEC-CHECK` in `ua.rs`). NAT between the gateway and Asterisk is handled
+from. There is no DNS, TCP, TLS, SRTP or ICE. A re-INVITE
+from the far end may move media, change codec, hold the call and add or drop
+video; the UA hands it to the application to answer. The gateway itself
+sends none. NAT between the gateway and Asterisk is handled
 by `rport` and RTP latching, but the advertised address must be set by hand.
 
 ## Verified against Asterisk 22

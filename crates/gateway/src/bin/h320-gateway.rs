@@ -44,6 +44,7 @@ struct Args {
     overlap: bool,
     setup_hlc: bool,
     add_channel_delay_ms: Option<u64>,
+    h261_cif: bool,
     video: gateway::config::PipelineFactory,
     sim_dial: Option<String>,
     sim_secs: u64,
@@ -60,7 +61,8 @@ fn usage() -> ! {
          \x20   [--no-register] [--dial-target N] [--terminal-number MSN] [--channels 1|2]\n\
          \x20   [--fast-update rtcp|info|both] [--no-bit-reverse] [--trace-bas] [--overlap] [--setup-hlc]\n\
          \x20   [--add-channel-delay MS]\n\
-         \x20   [--video h261|h264|vp8]  (h264/vp8: transcode through ffmpeg)\n\
+         \x20   [--video h261|h264|vp8]  (h264/vp8: transcode)\n\
+         \x20   [--h261-cif]  (with --video h261: the far end decodes CIF even if its SDP does not say so)\n\
          \x20 simulation (--isdn sim):\n\
          \x20   [--sim-dial N | --sim-incoming] [--sim-secs 10] [--sim-vcu-at SECS]\n\
          \x20   [--sim-no-hlc] [--expect-fast-update]"
@@ -90,6 +92,7 @@ fn parse_args() -> Args {
         overlap: false,
         setup_hlc: false,
         add_channel_delay_ms: None,
+        h261_cif: false,
         video: gateway::config::passthrough,
         sim_dial: Some("600".into()),
         sim_secs: 10,
@@ -138,11 +141,19 @@ fn parse_args() -> Args {
             "--video" => {
                 a.video = match val().as_str() {
                     "h261" => gateway::config::passthrough,
+                    #[cfg(feature = "transcode")]
                     "h264" => gateway::config::transcode_h264_vp8,
+                    #[cfg(feature = "transcode")]
                     "vp8" => gateway::config::transcode_vp8_h264,
+                    #[cfg(not(feature = "transcode"))]
+                    "h264" | "vp8" => {
+                        eprintln!("this build has no transcoder (feature \"transcode\")");
+                        std::process::exit(2)
+                    }
                     _ => usage(),
                 }
             }
+            "--h261-cif" => a.h261_cif = true,
             "--sim-dial" => a.sim_dial = Some(val()),
             "--sim-incoming" => a.sim_dial = None,
             "--sim-secs" => a.sim_secs = val().parse().unwrap_or_else(|_| usage()),
@@ -180,6 +191,10 @@ fn gateway_config(a: &Args) -> GatewayConfig {
     cfg.trace_bas = a.trace_bas;
     cfg.video_pipeline = a.video;
     cfg.setup_hlc = a.setup_hlc;
+    if a.h261_cif {
+        // MPI 2, 15 pictures a second, is also what the Vision sends.
+        cfg.h261_assume = "CIF=2;QCIF=1".into();
+    }
     if let Some(ms) = a.add_channel_delay_ms {
         cfg.add_channel_delay_ms = ms;
     }

@@ -12,8 +12,15 @@ rust-version = "1.95"
 name = "h320-gateway"
 path = "src/bin/h320-gateway.rs"
 
+[features]
+default = ["transcode"]
+# --video h264 and vp8. Needs the FFmpeg libraries (libavcodec, libswscale)
+# and their headers.
+transcode = ["dep:av"]
+
 [dependencies]
 audio = { path = "../audio" }
+av = { path = "../av", optional = true }
 h221 = { path = "../h221" }
 h242 = { path = "../h242" }
 h261 = { path = "../h261" }

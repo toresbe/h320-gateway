@@ -125,7 +125,11 @@ fn oversized_gob_is_split_with_gobn() {
 #[test]
 fn loss_resyncs_at_next_start_code() {
     let mut rng = Rng(7);
-    let (s, _) = stream(&mut rng, 2, |_| 600);
+    let (mut s, _) = stream(&mut rng, 2, |_| 600);
+    // A start code ends the last GOB: its filler is not macroblocks, so a
+    // flush could take its tail for one cut short, and hold it back.
+    s.push_bits(0x0001, 16);
+    s.push_bits(0, 4);
     let mut pk = Packetizer::new(1400);
     let packets = packetize_all(&mut pk, &s);
     let mut dp = Depacketizer::new();
@@ -142,7 +146,7 @@ fn loss_resyncs_at_next_start_code() {
         b.discard(packets[4].header.sbit as usize);
         b.len() - packets[4].header.ebit as usize
     };
-    assert_eq!(dp.output().len(), s.len() - lost);
+    assert_eq!(dp.output().len(), s.len() - 20 - lost);
 }
 
 #[test]

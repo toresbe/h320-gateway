@@ -28,6 +28,9 @@ enum Command {
     Reject(CallHandle, u16),
     Hangup(CallHandle),
     VideoUpdate(CallHandle),
+    Reinvite(CallHandle, String),
+    AnswerReinvite(CallHandle, Option<String>),
+    RejectReinvite(CallHandle, u16),
 }
 
 /// Handle to a running SIP endpoint. Cheap to clone.
@@ -109,6 +112,22 @@ impl Endpoint {
     pub fn request_video_update(&self, call: CallHandle) {
         self.send(Command::VideoUpdate(call))
     }
+
+    /// Offer new SDP during a call; see [`UserAgent::reinvite`].
+    pub fn reinvite(&self, call: CallHandle, sdp: String) {
+        self.send(Command::Reinvite(call, sdp))
+    }
+
+    /// Accept a re-INVITE ([`Event::ReInvite`]) with new SDP, or with the
+    /// SDP the call already has when `sdp` is `None`.
+    pub fn answer_reinvite(&self, call: CallHandle, sdp: Option<String>) {
+        self.send(Command::AnswerReinvite(call, sdp))
+    }
+
+    /// Refuse a re-INVITE. The call goes on as it was.
+    pub fn reject_reinvite(&self, call: CallHandle, code: u16) {
+        self.send(Command::RejectReinvite(call, code))
+    }
 }
 
 async fn run(
@@ -156,6 +175,9 @@ async fn run(
                     Some(Command::Reject(c, code)) => ua.reject(c, code),
                     Some(Command::Hangup(c)) => ua.hangup(now, c),
                     Some(Command::VideoUpdate(c)) => ua.request_video_update(now, c),
+                    Some(Command::Reinvite(c, sdp)) => ua.reinvite(now, c, sdp),
+                    Some(Command::AnswerReinvite(c, sdp)) => ua.answer_reinvite(now, c, sdp),
+                    Some(Command::RejectReinvite(c, code)) => ua.reject_reinvite(c, code),
                 }
             }
             _ = sleep => ua.handle_timeout(Instant::now()),

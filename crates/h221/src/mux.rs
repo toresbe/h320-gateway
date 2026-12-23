@@ -7,11 +7,11 @@
 //! of octets 17 (25 with ECS) to 80, and in each additional channel
 //! everything but SC bits 1-16.
 //!
-//! SPEC-CHECK: the order in which video bits are taken from the octets and
-//! channels (tables 19-21 of ETS 300 144) is not yet confirmed. This module
-//! assumes octet by octet, channel by channel within each 125 µs octet time,
-//! bit positions in ascending order. It also assumes the initial channel
-//! carries video when audio leaves room (see `video_in_initial`).
+//! Video bits are taken octet by octet, channel by channel within each
+//! 125 µs octet time, bit positions in ascending order, and the initial
+//! channel carries video when audio leaves room (see `video_in_initial`).
+//! H.261 crosses intact both ways with a real Vision 600 this way, on one
+//! and two B-channels.
 
 use crate::bits::{get_bit, set_bit, BitWriter, Frame, OCTETS_PER_FRAME};
 

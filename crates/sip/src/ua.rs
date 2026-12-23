@@ -92,11 +92,25 @@ pub enum Event {
         call: CallHandle,
         by_remote: bool,
     },
-    /// The far end sent new SDP in a re-INVITE or an ACK. The UA has
-    /// already answered with the gateway's existing SDP.
+    /// The far end sent a re-INVITE. The application must answer with
+    /// [`UserAgent::answer_reinvite`] or [`UserAgent::reject_reinvite`].
+    /// Without an offer the SDP in our answer is one, and the far end's
+    /// answer comes in the ACK, as [`Event::RemoteSdp`].
+    ReInvite {
+        call: CallHandle,
+        offer: Option<String>,
+    },
+    /// The far end answered SDP we offered during the call: with
+    /// [`UserAgent::reinvite`], or in the 200 to a re-INVITE that had no
+    /// offer (the answer then came in the ACK).
     RemoteSdp {
         call: CallHandle,
         sdp: String,
+    },
+    /// The far end refused our re-INVITE. The call goes on as it was.
+    ReInviteRefused {
+        call: CallHandle,
+        status: u16,
     },
     /// The far end asked for a full picture over SIP INFO.
     VideoUpdateRequested {
@@ -115,6 +129,7 @@ pub struct Transmit {
 enum Purpose {
     Register { expires: u32 },
     Invite(CallHandle),
+    ReInvite(CallHandle),
     InDialog(CallHandle),
     Cancel,
 }
@@ -187,6 +202,8 @@ struct Call {
     local_sdp: Option<String>,
     ack: Option<Vec<u8>>,
     pending_2xx: Option<Pending2xx>,
+    /// A re-INVITE the application has not answered yet, and its source.
+    pending_reinvite: Option<(Box<Message>, SocketAddr)>,
 }
 
 pub struct UserAgent {
@@ -226,6 +243,7 @@ fn reason(code: u16) -> &'static str {
         486 => "Busy Here",
         487 => "Request Terminated",
         488 => "Not Acceptable Here",
+        491 => "Request Pending",
         500 => "Server Internal Error",
         603 => "Decline",
         _ => "Unknown",
@@ -447,6 +465,7 @@ impl UserAgent {
             local_sdp: sdp,
             ack: None,
             pending_2xx: None,
+            pending_reinvite: None,
         };
         self.calls.insert(handle, call);
         self.send_invite(now, handle, None);
@@ -746,6 +765,73 @@ impl UserAgent {
         self.send_request(now, m, Purpose::InDialog(handle));
     }
 
+    /// Offer new SDP during a call. The answer arrives as
+    /// [`Event::RemoteSdp`].
+    pub fn reinvite(&mut self, now: Instant, handle: CallHandle, sdp: String) {
+        let busy = self
+            .client
+            .values()
+            .any(|t| t.purpose == Purpose::ReInvite(handle) && !t.completed);
+        let Some(call) = self.calls.get_mut(&handle) else {
+            return;
+        };
+        if busy || call.state != CallState::Confirmed || call.pending_reinvite.is_some() {
+            // RFC 3261 section 14.1: not while another one is under way.
+            self.events.push_back(Event::ReInviteRefused {
+                call: handle,
+                status: 491,
+            });
+            return;
+        }
+        call.local_cseq += 1;
+        let call = self.calls.get(&handle).unwrap();
+        let mut m = self.in_dialog_request(call, "INVITE", call.local_cseq);
+        m.add_header("Contact", self.contact());
+        m.add_header("Allow", ALLOW);
+        self.finish_request(&mut m);
+        m.set_body("application/sdp", sdp.into_bytes());
+        self.send_request(now, m, Purpose::ReInvite(handle));
+    }
+
+    fn on_reinvite_response(&mut self, handle: CallHandle, request: &Message, resp: &Message) {
+        let code = resp.status().unwrap_or(0);
+        let Some(call) = self.calls.get_mut(&handle) else {
+            return;
+        };
+        match code {
+            0..=199 => {}
+            200..=299 => {
+                if let Some(c) = resp.header("Contact") {
+                    call.remote_target = addr_uri(c).to_string();
+                }
+                call.local_sdp = Some(String::from_utf8_lossy(&request.body).into_owned());
+                call.invite_cseq = request.cseq().map(|c| c.0).unwrap_or(0);
+                let call = self.calls.get(&handle).unwrap();
+                let ack = self.ack_for_2xx(call);
+                self.transmits.push_back(Transmit {
+                    dest: self.cfg.proxy,
+                    data: ack.clone(),
+                });
+                self.calls.get_mut(&handle).unwrap().ack = Some(ack);
+                self.events.push_back(Event::RemoteSdp {
+                    call: handle,
+                    sdp: String::from_utf8_lossy(&resp.body).into_owned(),
+                });
+            }
+            408 | 481 => {
+                self.calls.remove(&handle);
+                self.events.push_back(Event::Hangup {
+                    call: handle,
+                    by_remote: true,
+                });
+            }
+            _ => self.events.push_back(Event::ReInviteRefused {
+                call: handle,
+                status: code,
+            }),
+        }
+    }
+
     // ----- Input --------------------------------------------------------
 
     pub fn handle_datagram(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
@@ -906,6 +992,7 @@ impl UserAgent {
         match purpose {
             Purpose::Register { expires } => self.on_register_response(now, &resp, expires),
             Purpose::Invite(h) => self.on_invite_response(now, h, &resp),
+            Purpose::ReInvite(h) => self.on_reinvite_response(h, &request, &resp),
             Purpose::InDialog(h) => {
                 let is_bye = method == "BYE";
                 if is_bye {
@@ -985,12 +1072,13 @@ impl UserAgent {
         match method.as_str() {
             "INVITE" if req.to_tag().is_none() => self.on_new_invite(from, req),
             "INVITE" => match call {
-                Some(h) => self.on_reinvite(now, h, from, req),
+                Some(h) => self.on_reinvite(h, from, req),
                 None => self.respond(&req, from, 481, &[]),
             },
             "BYE" => {
                 self.respond(&req, from, if call.is_some() { 200 } else { 481 }, &[]);
                 if let Some(h) = call {
+                    self.reject_reinvite(h, 487);
                     let c = self.calls.remove(&h).unwrap();
                     if c.state != CallState::Ending {
                         self.events.push_back(Event::Hangup {
@@ -1051,6 +1139,7 @@ impl UserAgent {
             local_sdp: None,
             ack: None,
             pending_2xx: None,
+            pending_reinvite: None,
         };
         self.calls.insert(handle, call);
         self.respond_to_offer(handle, 100, None);
@@ -1062,27 +1151,41 @@ impl UserAgent {
         });
     }
 
-    fn on_reinvite(&mut self, now: Instant, h: CallHandle, from: SocketAddr, req: Message) {
-        let contact = self.contact();
-        let user_agent = self.cfg.user_agent.clone();
+    fn on_reinvite(&mut self, h: CallHandle, from: SocketAddr, req: Message) {
         let call = self.calls.get_mut(&h).unwrap();
         if call.state != CallState::Confirmed {
             self.respond(&req, from, 491, &[]);
             return;
         }
-        let cseq = req.cseq().map(|c| c.0).unwrap_or(0);
-        call.invite_cseq = cseq;
+        if call.pending_reinvite.is_some() {
+            // RFC 3261 section 14.2: one at a time.
+            self.respond(&req, from, 500, &[("Retry-After", "1".into())]);
+            return;
+        }
         if let Some(c) = req.header("Contact") {
             call.remote_target = addr_uri(c).to_string();
         }
-        // SPEC-CHECK: codec changes in a re-INVITE are not renegotiated.
-        // The gateway answers with the SDP it already has (new o= version
-        // only if Asterisk ever needs it), which covers session refresh
-        // and Asterisk's direct-media re-INVITEs.
+        let offer = (!req.body.is_empty()).then(|| String::from_utf8_lossy(&req.body).into_owned());
+        call.pending_reinvite = Some((Box::new(req), from));
+        self.events.push_back(Event::ReInvite { call: h, offer });
+    }
+
+    /// Accept a re-INVITE with new SDP, or with the SDP we already have.
+    pub fn answer_reinvite(&mut self, now: Instant, handle: CallHandle, sdp: Option<String>) {
+        let contact = self.contact();
+        let Some(call) = self.calls.get_mut(&handle) else {
+            return;
+        };
+        let Some((req, from)) = call.pending_reinvite.take() else {
+            return;
+        };
+        if sdp.is_some() {
+            call.local_sdp = sdp;
+        }
         let mut resp = Message::response_to(&req, 200, "OK");
         resp.add_header("Contact", contact);
         resp.add_header("Allow", ALLOW);
-        resp.add_header("User-Agent", user_agent);
+        resp.add_header("User-Agent", self.cfg.user_agent.clone());
         if let Some(sdp) = &call.local_sdp {
             resp.set_body("application/sdp", sdp.clone().into_bytes());
         }
@@ -1090,7 +1193,7 @@ impl UserAgent {
         call.pending_2xx = Some(Pending2xx {
             bytes: data.clone(),
             dest: from,
-            cseq,
+            cseq: req.cseq().map(|c| c.0).unwrap_or(0),
             next: now + T1,
             interval: T1,
             deadline: now + TIMEOUT,
@@ -1100,11 +1203,15 @@ impl UserAgent {
             s.last_response = Some(data.clone());
         }
         self.transmits.push_back(Transmit { dest: from, data });
-        if !req.body.is_empty() {
-            self.events.push_back(Event::RemoteSdp {
-                call: h,
-                sdp: String::from_utf8_lossy(&req.body).into_owned(),
-            });
+    }
+
+    /// Refuse a re-INVITE, e.g. with 488. The call goes on as it was.
+    pub fn reject_reinvite(&mut self, handle: CallHandle, code: u16) {
+        let Some(call) = self.calls.get_mut(&handle) else {
+            return;
+        };
+        if let Some((req, from)) = call.pending_reinvite.take() {
+            self.respond(&req, from, code, &[]);
         }
     }
 
@@ -1126,6 +1233,12 @@ impl UserAgent {
     }
 
     fn on_cancel(&mut self, from: SocketAddr, req: Message, call: Option<CallHandle>) {
+        if let Some(h) = call.filter(|h| self.calls[h].pending_reinvite.is_some()) {
+            // Only the re-INVITE is cancelled; the call stays up.
+            self.respond(&req, from, 200, &[]);
+            self.reject_reinvite(h, 487);
+            return;
+        }
         let offered = call.filter(|h| matches!(self.calls[h].state, CallState::Offered { .. }));
         self.respond(&req, from, if offered.is_some() { 200 } else { 481 }, &[]);
         if let Some(h) = offered {
@@ -1189,7 +1302,7 @@ impl UserAgent {
                         }
                     }
                 }
-                Purpose::InDialog(h) => {
+                Purpose::InDialog(h) | Purpose::ReInvite(h) => {
                     if let Some(c) = self.calls.remove(&h) {
                         if c.state != CallState::Ending {
                             self.events.push_back(Event::Hangup {

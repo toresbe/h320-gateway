@@ -11,8 +11,8 @@
 //! * [`ua`]: a sans-I/O SIP user agent (registration, calls, transactions).
 //! * [`endpoint`] and [`media`]: Tokio sockets around the above.
 //!
-//! Details that could not be checked against Asterisk or the RFCs yet are
-//! marked `SPEC-CHECK`.
+//! One detail is not checked against a far end other than Asterisk; it is
+//! marked `SPEC-CHECK` in [`media`].
 
 pub mod alaw;
 pub mod auth;

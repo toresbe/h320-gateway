@@ -227,6 +227,11 @@ impl Direction {
         }
     }
 
+    /// We may send media.
+    pub fn sends(self) -> bool {
+        matches!(self, Direction::SendRecv | Direction::SendOnly)
+    }
+
     /// The direction an answer uses for an offered direction.
     fn reverse(self) -> Direction {
         match self {
@@ -415,6 +420,14 @@ pub struct Stream {
     pub pli: bool,
 }
 
+impl Stream {
+    /// The far end wants media from us: it is not on hold, neither by
+    /// direction nor the old way, by an address of 0.0.0.0.
+    pub fn wants_media(&self) -> bool {
+        self.direction.sends() && !self.remote_rtp.ip().is_unspecified()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Negotiated {
     pub audio: Option<Stream>,
@@ -577,6 +590,64 @@ pub fn answer(
     local: &LocalMedia,
     session_id: u64,
 ) -> Result<(SessionDescription, Negotiated), SdpError> {
+    answer_version(remote, cfg, local, session_id, 1)
+}
+
+/// Our offer in the answer to a re-INVITE that had none, after `last`. It
+/// must keep the order of the `m=` sections (RFC 3264 section 8), so if the
+/// far end once set another order than ours, `last` goes out again.
+pub fn offer_again(
+    cfg: &MediaConfig,
+    local: &LocalMedia,
+    last: &SessionDescription,
+) -> SessionDescription {
+    let new = offer(cfg, local, last.origin.session_id, last.origin.version);
+    let kinds = |s: &SessionDescription| -> Vec<String> {
+        s.media.iter().map(|m| m.kind.clone()).collect()
+    };
+    if new == *last || !kinds(&new).starts_with(&kinds(last)) {
+        return last.clone();
+    }
+    let mut new = new;
+    new.origin.version += 1;
+    new
+}
+
+/// Answer a re-INVITE's offer, given what is in use now and the SDP we sent
+/// last. The codecs in use stay if the far end still lists them. The `o=`
+/// version goes up only if the answer differs from `last` (RFC 3264
+/// section 8).
+pub fn answer_again(
+    remote: &SessionDescription,
+    cfg: &MediaConfig,
+    local: &LocalMedia,
+    current: &Negotiated,
+    last: &SessionDescription,
+) -> Result<(SessionDescription, Negotiated), SdpError> {
+    let mut cfg = cfg.clone();
+    for (prefs, now) in [
+        (&mut cfg.audio, &current.audio),
+        (&mut cfg.video, &current.video),
+    ] {
+        if let Some(now) = now {
+            prefs.sort_by_key(|c| *c != now.codec);
+        }
+    }
+    let o = &last.origin;
+    let (mut sdp, neg) = answer_version(remote, &cfg, local, o.session_id, o.version)?;
+    if sdp != *last {
+        sdp.origin.version += 1;
+    }
+    Ok((sdp, neg))
+}
+
+fn answer_version(
+    remote: &SessionDescription,
+    cfg: &MediaConfig,
+    local: &LocalMedia,
+    session_id: u64,
+    version: u64,
+) -> Result<(SessionDescription, Negotiated), SdpError> {
     let mut neg = Negotiated::default();
     let mut media = Vec::new();
     for m in &remote.media {
@@ -615,7 +686,7 @@ pub fn answer(
     if neg.audio.is_none() && neg.video.is_none() {
         return Err(SdpError("no common codec".into()));
     }
-    Ok((session(local, session_id, 1, media), neg))
+    Ok((session(local, session_id, version, media), neg))
 }
 
 /// Read the far end's answer to an offer the gateway made.
@@ -706,6 +777,54 @@ a=sendrecv\r\n";
         let text = ans.to_text();
         assert!(text.contains("m=audio 20000 RTP/AVP 8 101\r\n"), "{text}");
         assert!(text.contains("m=video 20002 RTP/AVP 31\r\n"));
+    }
+
+    #[test]
+    fn answers_a_new_offer() {
+        let cfg = MediaConfig {
+            audio: vec![Codec::Pcma, Codec::G722],
+            ..MediaConfig::default()
+        };
+        // The call runs on G.722, chosen when nothing else was offered.
+        let only_g722 = ASTERISK_OFFER.replace("RTP/AVP 0 8 9 101", "RTP/AVP 9 101");
+        let first = SessionDescription::parse(&only_g722).unwrap();
+        let (sdp1, neg1) = answer(&first, &cfg, &local(), 9).unwrap();
+        let (same, _) = answer_again(&first, &cfg, &local(), &neg1, &sdp1).unwrap();
+        assert_eq!(same, sdp1);
+
+        // It stays when A-law becomes possible too, so nothing changes in
+        // our SDP although the far end moved.
+        let moved = ASTERISK_OFFER.replace("10.0.0.1", "10.0.0.5");
+        let moved = SessionDescription::parse(&moved).unwrap();
+        let (sdp2, neg2) = answer_again(&moved, &cfg, &local(), &neg1, &sdp1).unwrap();
+        let a = neg2.audio.as_ref().unwrap();
+        assert_eq!(a.codec, Codec::G722);
+        assert_eq!(a.remote_rtp, "10.0.0.5:10000".parse().unwrap());
+        assert_eq!(sdp2, sdp1);
+
+        // Hold, and video gone: a new version.
+        let hold = ASTERISK_OFFER
+            .replace("a=ptime:20\r\na=sendrecv", "a=ptime:20\r\na=sendonly")
+            .replace("m=video 10002", "m=video 0");
+        let hold = SessionDescription::parse(&hold).unwrap();
+        let (sdp3, neg3) = answer_again(&hold, &cfg, &local(), &neg2, &sdp2).unwrap();
+        assert!(!neg3.audio.as_ref().unwrap().wants_media());
+        assert!(neg3.video.is_none());
+        assert_eq!(sdp3.origin.version, 2);
+        assert_eq!(sdp3.origin.session_id, 9);
+        assert!(sdp3.to_text().contains("m=video 0 "));
+
+        // Asked to offer, we offer everything again, off hold.
+        let again = offer_again(&cfg, &local(), &sdp3);
+        assert_eq!(again.origin.version, 3);
+        assert!(again.to_text().contains("m=video 20002 "));
+        assert!(!again.to_text().contains("a=recvonly"));
+
+        // Nothing usable is an error, and the call goes on as it was.
+        let none = ASTERISK_OFFER.replace("m=audio 10000", "m=audio 0");
+        let none = none.replace("m=video 10002", "m=video 0");
+        let none = SessionDescription::parse(&none).unwrap();
+        assert!(answer_again(&none, &cfg, &local(), &neg3, &sdp3).is_err());
     }
 
     #[test]
