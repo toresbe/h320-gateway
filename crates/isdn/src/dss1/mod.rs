@@ -37,8 +37,8 @@
 //!
 //! An octet 4a saying "initial channel" always starts a new session.
 //! Outgoing additional calls are placed with [`Network::setup_additional`].
-//! SPEC-CHECK: whether the Vision 600 sends octet 4a, and what it dials
-//! for the second channel.
+//! The Vision 600 sends no octet 4a and dials the same number for the
+//! second channel, so the second rule is the one that groups its calls.
 
 mod timers;
 

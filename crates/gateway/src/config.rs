@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use h242::caps::{AudioCaps, CapabilitySet, H261Caps};
 use h242::Preferences;
+use sip::sdp::{MediaConfig, Negotiated};
 use sip::{Codec, UaConfig};
 
 use crate::video::{H261Passthrough, VideoPipeline};
@@ -29,15 +30,17 @@ pub fn passthrough() -> Box<dyn VideoPipeline> {
 }
 
 /// Transcodes to H.264 (preferred) or VP8 for the SIP side.
+#[cfg(feature = "transcode")]
 pub fn transcode_h264_vp8() -> Box<dyn VideoPipeline> {
-    use crate::transcode::{FfmpegTranscoder, IpVideo};
-    Box::new(FfmpegTranscoder::new(vec![IpVideo::H264, IpVideo::Vp8]))
+    use crate::transcode::{IpVideo, Transcoder};
+    Box::new(Transcoder::new(vec![IpVideo::H264, IpVideo::Vp8]))
 }
 
 /// Transcodes to VP8 (preferred) or H.264 for the SIP side.
+#[cfg(feature = "transcode")]
 pub fn transcode_vp8_h264() -> Box<dyn VideoPipeline> {
-    use crate::transcode::{FfmpegTranscoder, IpVideo};
-    Box::new(FfmpegTranscoder::new(vec![IpVideo::Vp8, IpVideo::H264]))
+    use crate::transcode::{IpVideo, Transcoder};
+    Box::new(Transcoder::new(vec![IpVideo::Vp8, IpVideo::H264]))
 }
 
 pub struct GatewayConfig {
@@ -68,6 +71,11 @@ pub struct GatewayConfig {
     /// B-channels a call may use: 1 (64K) or 2 (128K).
     pub max_channels: u8,
     pub fast_update_to_ip: FastUpdateVia,
+    /// Picture sizes (as RFC 4587 fmtp) a far end that takes H.261 is
+    /// assumed to decode when its SDP names none. Asterisk 22 never names
+    /// any, whatever the phone behind it can do. The default is RFC 4587's
+    /// own: QCIF.
+    pub h261_assume: String,
     /// Builds the video pipeline for each call.
     pub video_pipeline: PipelineFactory,
     /// H.242 mode preferences towards the Vision.
@@ -91,10 +99,39 @@ impl GatewayConfig {
             add_channel_delay_ms: 4000,
             max_channels: 2,
             fast_update_to_ip: FastUpdateVia::Rtcp,
+            h261_assume: "QCIF=1".into(),
             video_pipeline: passthrough,
             prefs: Preferences::default(),
             trace_bas: false,
         }
+    }
+
+    /// What SDP offers and answers may contain, with the video codecs of
+    /// the call's pipeline.
+    pub(crate) fn media(&self, video: Vec<Codec>) -> MediaConfig {
+        MediaConfig {
+            audio: self.audio_codecs.clone(),
+            video,
+            telephone_event: false,
+            ..MediaConfig::default()
+        }
+    }
+
+    /// The H.261 the gateway can receive from the Vision, given what the
+    /// SIP side agreed on.
+    pub(crate) fn video_caps(&self, neg: &Negotiated) -> Option<H261Caps> {
+        let v = neg.video.as_ref()?;
+        if v.codec != Codec::H261 {
+            // A transcoder takes any H.261 the Vision sends.
+            return Some(h261_caps_from_fmtp(Some("CIF=1;QCIF=1")));
+        }
+        let named = v
+            .fmtp
+            .as_deref()
+            .filter(|f| f.to_ascii_uppercase().contains("CIF="));
+        Some(h261_caps_from_fmtp(Some(
+            named.unwrap_or(&self.h261_assume),
+        )))
     }
 }
 

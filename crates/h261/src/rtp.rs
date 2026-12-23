@@ -16,21 +16,16 @@
 //! the caller's job. The marker bit is set on the last packet of a picture.
 //!
 //! The packetizer cuts at start codes, so most packets begin with a GOB or
-//! picture header and carry zeros in GOBN, MBAP, QUANT, HMVD and VMVD.
-//!
-//! Limitation: RFC 4587 3.2 says packets "must start and end on an MB
-//! boundary", so a GOB too large for one packet must be split between
-//! macroblocks, with MBAP, QUANT and the motion vector predictors filled in
-//! (section 4.2). This is the one place this crate breaks the RFC. That needs a macroblock-layer parser,
-//! which this crate does not have yet. Oversized GOBs are split at byte
-//! boundaries with GOBN set and the other fields zero. Decoders that simply
-//! join payloads (such as FFmpeg's) handle this; decoders that use the
-//! fields to recover after loss will not. At 64 to 128 kbit/s GOBs rarely
-//! exceed a 1400-byte packet.
+//! picture header and carry zeros in GOBN, MBAP, QUANT, HMVD and VMVD. A GOB
+//! too large for one packet is cut between macroblocks, and the fields then
+//! give a decoder what it needs to start there (RFC 4587 3.2 and 4.1). If
+//! the bits do not parse as macroblocks (a damaged GOB, say) they are cut
+//! at the size limit instead, with only GOBN set.
 
 use std::collections::VecDeque;
 
 use crate::bits::BitBuf;
+use crate::mb::{self, MbState};
 
 /// Static RTP payload type for H.261 (RFC 3551).
 pub const PAYLOAD_TYPE: u8 = 31;
@@ -54,7 +49,7 @@ pub struct H261Header {
     pub motion_vectors: bool,
     /// GOB number in effect at the start of the packet (0-15).
     pub gobn: u8,
-    /// Macroblock address predictor (0-31).
+    /// Macroblock address predictor, minus one (0-31).
     pub mbap: u8,
     /// Quantizer in effect at the start of the packet (0-31).
     pub quant: u8,
@@ -137,6 +132,9 @@ pub struct Packetizer {
     unit_gn: u8,
     /// The current unit begins with a start code.
     unit_has_header: bool,
+    /// Decoder state at the start of the current unit, if it starts at a
+    /// macroblock boundary inside a GOB.
+    unit_state: Option<MbState>,
     synced: bool,
     shift: u32,
     tr: Option<u8>,
@@ -155,6 +153,7 @@ impl Packetizer {
             unit_pos: 0,
             unit_gn: 0,
             unit_has_header: false,
+            unit_state: None,
             synced: false,
             shift: 0,
             tr: None,
@@ -199,6 +198,7 @@ impl Packetizer {
             }
             self.unit_gn = gn;
             self.unit_has_header = true;
+            self.unit_state = None;
             if gn == 0 {
                 self.tr = None;
             }
@@ -208,7 +208,8 @@ impl Packetizer {
             let limit = self.chunk_bits();
             // Keep enough bits back that a start code is never split.
             if self.unit.len() >= limit + HEADER_PREFIX_BITS {
-                self.emit(limit, false);
+                let (n, state) = self.cut(limit);
+                self.emit_one(n, false, state);
             }
         }
     }
@@ -218,17 +219,34 @@ impl Packetizer {
         (self.max_payload - HEADER_LEN) * 8 - (self.unit_pos % 8) as usize
     }
 
+    /// Where to cut a unit with more than `limit` bits, and the state
+    /// there: at the last macroblock boundary, if the unit parses.
+    fn cut(&self, limit: usize) -> (usize, Option<MbState>) {
+        if !self.unit_has_header && self.unit_state.is_none() {
+            return (limit, None); // already lost track in this GOB
+        }
+        match mb::last_boundary(&self.unit, self.unit_state, limit) {
+            Ok(Some(b)) => (b.pos, Some(b.state)),
+            _ => (limit, None),
+        }
+    }
+
     /// Sends the first `n` bits of the unit as one or more packets.
     fn emit(&mut self, mut n: usize, marker: bool) {
         while n > 0 {
-            let chunk = n.min(self.chunk_bits());
-            let last = chunk == n;
-            self.emit_one(chunk, marker && last);
+            let limit = self.chunk_bits();
+            if n <= limit {
+                return self.emit_one(n, marker, None);
+            }
+            let (chunk, state) = self.cut(limit);
+            self.emit_one(chunk, false, state);
             n -= chunk;
         }
     }
 
-    fn emit_one(&mut self, n: usize, marker: bool) {
+    /// Sends the first `n` bits of the unit. `next` is the decoder state
+    /// after them, if known.
+    fn emit_one(&mut self, n: usize, marker: bool, next: Option<MbState>) {
         let starts_with_code = self.unit_has_header;
         if starts_with_code && self.unit_gn == 0 {
             // Picture header: PSC (20 bits) then TR (5 bits).
@@ -239,18 +257,28 @@ impl Packetizer {
         bits.push_bits(0, u32::from(sbit));
         bits.append(&mut self.unit.take(n));
         let (data, ebit) = bits.to_bytes();
-        let header = H261Header {
+        let mut header = H261Header {
             sbit,
             ebit,
             intra: false,
             motion_vectors: self.motion_vectors,
-            // RFC 4587 4.1: GOBN, MBAP, QUANT, HMVD and VMVD are 0 when the
-            // packet begins with a GOB header (a PSC counts, since GOB 1's
-            // header follows it in the same packet). Continuation packets
-            // should carry real MBAP/QUANT/MVD values; see the module docs.
-            gobn: if starts_with_code { 0 } else { self.unit_gn },
             ..Default::default()
         };
+        // RFC 4587 4.1: GOBN, MBAP, QUANT, HMVD and VMVD are 0 when the
+        // packet begins with a GOB header (a PSC counts, since GOB 1's
+        // header follows it in the same packet).
+        if !starts_with_code {
+            header.gobn = self.unit_gn;
+            if let Some(s) = self.unit_state {
+                // After macroblock 33 only stuffing can follow, so the
+                // address no longer matters; it just has to fit.
+                header.mbap = s.mba.saturating_sub(1).min(31);
+                header.quant = s.quant;
+                if self.motion_vectors {
+                    (header.hmvd, header.vmvd) = s.mv;
+                }
+            }
+        }
         self.out.push_back(Packet {
             header,
             marker,
@@ -259,9 +287,10 @@ impl Packetizer {
         });
         self.unit_pos += n as u64;
         self.unit_has_header = false;
+        self.unit_state = next;
     }
 
-    /// Sends everything buffered, with the marker bit set on the last
+    /// Sends everything buffered up to the last whole macroblock, with the marker bit set on the last
     /// packet. Call it when the bitstream pauses (for example when the
     /// ISDN side has sent only fill for a while), since otherwise the end
     /// of a picture is only known when the next picture header arrives.
@@ -269,11 +298,37 @@ impl Packetizer {
         if !self.synced || self.unit.is_empty() {
             return;
         }
-        // Up to 19 trailing zero bits could be the start of a start code;
-        // a paused encoder has already sent them all, so send them.
+        // A macroblock cut short by the pause stays until the rest of it
+        // comes: a decoder could do nothing with its first half.
         let n = self.unit.len();
-        self.emit(n, true);
-        self.shift = 0;
+        let known = self.unit_has_header || self.unit_state.is_some();
+        let end = if known {
+            mb::last_boundary(&self.unit, self.unit_state, n)
+        } else {
+            Err(mb::Invalid)
+        };
+        match end {
+            Ok(Some(b)) => {
+                // Split first, so that what is left fits one packet and
+                // ends in `b.state`.
+                let mut left = b.pos;
+                while left > self.chunk_bits() {
+                    let (chunk, state) = self.cut(self.chunk_bits());
+                    self.emit_one(chunk, false, state);
+                    left -= chunk;
+                }
+                self.emit_one(left, true, Some(b.state));
+            }
+            // Not even one macroblock yet.
+            Ok(None) => {}
+            // Up to 19 trailing zero bits could be the start of a start
+            // code; a paused encoder has already sent them all, so send
+            // them.
+            Err(mb::Invalid) => {
+                self.emit(n, true);
+                self.shift = 0;
+            }
+        }
     }
 
     /// Returns the next finished packet.

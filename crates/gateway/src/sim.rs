@@ -51,6 +51,9 @@ pub struct SimConfig {
     /// Mark the second channel's SETUP as "subsequent channel of H.221"
     /// in the HLC. Without it the gateway pairs channels by number.
     pub hlc: bool,
+    /// Switch to this audio mode this long into the call, like a user
+    /// picking another audio quality in the Vision's menu.
+    pub switch_audio: Option<(Duration, h242::AudioMode)>,
     /// Log every BAS code.
     pub trace_bas: bool,
 }
@@ -64,6 +67,7 @@ impl Default for SimConfig {
             vcu_at: Some(Duration::from_secs(4)),
             fps: 10,
             hlc: true,
+            switch_audio: None,
             trace_bas: false,
         }
     }
@@ -618,6 +622,17 @@ impl Vision<'_> {
                 link.control_mut().send_ci(ControlIndication::Vcu);
                 self.report.vcu_sent += 1;
                 tracing::info!("sim: sent fast update request (VCU)");
+            }
+        }
+        if let (Some((at, audio)), Some(t0)) = (self.cfg.switch_audio, self.connected_at) {
+            if t0.elapsed() >= at {
+                self.cfg.switch_audio = None;
+                tracing::info!("sim: the user picks {audio:?}");
+                link.control_mut().set_preferences(h242::Preferences {
+                    audio: vec![audio],
+                    follow_remote_audio: false,
+                    ..h242::Preferences::default()
+                });
             }
         }
         self.poll_link();

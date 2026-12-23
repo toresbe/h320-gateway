@@ -53,7 +53,8 @@ with `--isdn sim`: a simulated Vision 600 on a mock ISDN line in the same
 process dials 600, Asterisk's echo test. The Vision sends a 1 kHz tone
 in G.728 and an H.261-shaped video stream whose every GOB carries a
 checkable pattern, goes from 1B to 2B, and sends a fast update request.
-It passes when the tone and intact pictures come back in both modes, and
+It passes when the tone and intact pictures come back in both modes,
+Asterisk's qualify (SIP OPTIONS) finds the gateway reachable, and
 the picture update request that Asterisk's `Echo()` sends when video
 starts reaches the Vision as an H.230 VCU. A passing run ends with:
 

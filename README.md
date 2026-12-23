@@ -23,13 +23,19 @@ the Vision, using about 75% of the H.221 video channel. Calls fall back to
 | `h221` | H.221 framing: FAS, BAS with (16,8) error correction, CRC-4, multiframes, frame and multiframe alignment, 2B channel alignment, audio/video multiplexing | Working with the real Vision at 64K and 128K |
 | `audio` | G.728 codec (wraps `oxideav-g728`) with H.221 2-bit framing, G.722 codec and 56/48 to 64 kbit/s conversion, G.711 A-law and its 56 kbit/s form | Working. G.728 and G.722 bit-exact on their ITU test vectors |
 | `h242` | H.242 capability exchange, mode switching, 1B to 2B, H.230 control and indication; simulated H.320 terminal and ISDN line | Working with the real Vision; regression test on a captured call (`tests/vision_capture.rs`) |
-| `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587 | Working with the real Vision |
+| `h261` | H.261 BCH(511,493) error-correction framing (lock, correct, strip, add with fill) and RTP payloads per RFC 4587, cut at GOB or macroblock boundaries | Working with the real Vision |
+| `av` | The parts of FFmpeg's libavcodec and libswscale the transcoder needs, through a small C shim | Tested without hardware |
 | `isdn` | `IsdnPort` trait; userspace HFC-S USB driver over usbfs behind a `Chip` trait; network-side layer-1 activation and LAPD (Q.921: TEI assignment, data links, broadcast); mock backend; network-side DSS1 (Q.931) call control with 2B session association; Tokio driver | DSS1 worked with the real Vision through mISDN. The userspace driver that replaced mISDN is tested end to end on a simulated chip, not yet on the miniVigor |
 | `sip` | SIP user agent, SDP and RTP/RTCP (FIR/PLI) towards Asterisk; `sipua` test endpoint; `sipleg`, one SIP leg driven over stdin/stdout for bridges to other call systems | Working against Asterisk 22 in the Docker rig and on a real Asterisk |
-| `gateway` | The `h320-gateway` program: call controller, audio bridge, video bridge or ffmpeg transcoder, fast update in both directions, a simulated Vision 600 and a SIP echo peer | Working with the real Vision; also `cargo test` and the Docker rig without hardware |
+| `gateway` | The `h320-gateway` program: call controller, audio bridge, video bridge or libav transcoder, fast update in both directions, a simulated Vision 600 and a SIP echo peer | Working with the real Vision; also `cargo test` and the Docker rig without hardware |
 
-Everything above the ISDN backend is pure Rust with no hardware
-dependency, and is tested against a simulated terminal.
+Everything above the ISDN backend works without hardware and is tested
+against a simulated terminal. All of it is Rust except the shim in `av`.
+
+Newer than those calls, and so not yet tried with the real Vision: the
+userspace ISDN driver, the in-process transcoder (it replaced ffmpeg
+subprocesses, with the same picture sizes, rates and bitrates), following
+re-INVITEs, mode 0 forcing, and splitting RTP packets between macroblocks.
 
 ### The ISDN backend: a userspace HFC-S USB driver
 
@@ -60,6 +66,12 @@ B-channels) and hand it to `NtPort::new`; nothing above changes.
 
 ## Running the gateway
 
+The transcoder needs the FFmpeg libraries and their headers: on Debian or
+Ubuntu `apt install libavcodec-dev libswscale-dev libavutil-dev pkg-config`,
+with libx264 and libvpx support as distributions build them, and a C
+compiler. To do without, build with `--no-default-features`; `--video h261`
+then is the only choice.
+
 ```sh
 cargo build --release -p gateway -p sip
 target/release/h320-gateway --isdn hfcsusb --user 27 --password SECRET \
@@ -77,7 +89,8 @@ Options:
 | Option | Effect |
 | --- | --- |
 | `--isdn hfcsusb[:PORT]` | The first HFC-S USB adapter, or the one on a USB port such as `hfcsusb:3-2` |
-| `--video h261\|h264\|vp8` | `h261` (default) passes H.261 through untouched. `h264` and `vp8` transcode through ffmpeg (`gateway::transcode`) and offer that codec first, the other second |
+| `--video h261\|h264\|vp8` | `h261` (default) passes H.261 through untouched. `h264` and `vp8` transcode (`gateway::transcode`) and offer that codec first, the other second |
+| `--h261-cif` | With `--video h261`: take CIF from the Vision even if the far end's SDP does not say it decodes CIF, see below |
 | `--channels 1\|2` | Limit calls to 64K, or allow 128K (default) |
 | `--add-channel-delay MS` | On calls to the Vision, wait this long after the capability exchange before adding the second B-channel (default 4000) |
 | `--overlap` | Wait for overlap digits (T302) after a SETUP with no Sending Complete. Off by default, see below |
@@ -98,13 +111,23 @@ Options:
   otherwise (always for G.728).
 - Video goes through a `gateway::video::VideoPipeline`. The default moves
   H.261 between the BCH-framed H.221 video channel and RFC 4587 RTP
-  without decoding it. The ffmpeg transcoder runs three ffmpeg processes
-  per call: H.264/VP8 to raw CIF, raw CIF to H.261 at a bitrate that
-  follows the current H.221 mode (restarted on a mode change, and to
-  answer a fast update with an intra picture), and H.261 to H.264/VP8.
+  without decoding it. The transcoder decodes and encodes with libav in
+  one thread per direction. The bitrate of its H.261 follows the current
+  H.221 mode.
 - Fast update: an H.230 VCU from the Vision goes out as RTCP FIR/PLI or
   SIP INFO. RTCP FIR/PLI and SIP INFO `picture_fast_update` from SIP
-  become a VCU to the Vision, or an encoder restart when transcoding.
+  become a VCU to the Vision. When transcoding, each request goes to the
+  gateway's own encoder instead, which makes its next picture an intra
+  picture, and the gateway asks the SIP side for a keyframe when RTP
+  packets are lost.
+- A re-INVITE may move the SIP side's media, change codecs, put the call on
+  hold, and drop or bring back video. H.242 tells the Vision when what the
+  gateway can receive changes.
+- Asterisk answers H.261 without fmtp, which RFC 4587 reads as QCIF only,
+  so in H.261 passthrough the Vision is asked for QCIF. If the phone behind
+  Asterisk decodes CIF, `--h261-cif` says so.
+- If H.242's timer T3 runs out, both ends are forced back to mode 0 before
+  a new capability exchange (H.242 §9.3, §10.1.1).
 
 ## What the real Vision 600 does
 
@@ -150,8 +173,9 @@ are in [`rig/systemd`](rig/systemd); passwords come from
 
 The test extensions are `sipua` instances fed by ffmpeg with H.264 and
 A-law RTP. On pbx, the Vision's PJSIP endpoint and dialplan live in
-`pjsip_vision.conf` and `extensions-vision.conf`. Qualify is off for
-extension 27 because the gateway does not answer SIP OPTIONS yet.
+`pjsip_vision.conf` and `extensions-vision.conf`. Qualify is still off for
+extension 27. The gateway answers SIP OPTIONS, and the Docker rig checks
+that Asterisk's qualify then finds it reachable, so it can be turned on.
 
 ```sh
 sudo systemctl restart h320-gateway
@@ -160,51 +184,43 @@ journalctl -u h320-gateway -f
 
 ## Known gaps
 
-- One call at a time (a 128K call takes both B-channels).
-- No answer to SIP OPTIONS, so Asterisk's qualify must be off.
-- Re-INVITEs that move media or change codecs are logged, not followed.
-- Some H.221 modes still fail, for example 128K with G.722 audio.
-- The transcoder is ffmpeg subprocesses over loopback UDP. In-process
-  libav would cut latency and let fast update requests reach the encoders
-  directly.
-- Asterisk answers H.261 without fmtp, which RFC 4587 reads as QCIF only,
-  so in H.261 passthrough the gateway offers the Vision QCIF only.
-- Resampling between 8 and 16 kHz (for G.722 against PCMA, or G.728
-  against G.722) is linear interpolation and pair averaging.
-- `oxideav-g728` 0.0.8 shifts an `i16` by 16 or more in its postfilter
-  (`annex_g_pitch.rs`, `ptap >> nrs`) when the pitch correlation is tiny.
-  Debug builds panic, release builds compute a wrong pitch tap. The
-  workspace turns off overflow checks for that crate in debug builds until
-  upstream fixes it (should become `0` for `nrs >= 16`).
+- The userspace ISDN driver has not carried a call on the miniVigor yet.
+- That driver is a port of Linux's `hfcsusb`, which is GPL-2.0, while the
+  workspace says MIT or Apache-2.0. The licence needs settling before the
+  code is distributed.
+- Re-INVITEs are tested against the gateway's own SIP peer. The rig's
+  Asterisk did not send any, not even with `direct_media=yes`.
+
+By design:
+
+- One call at a time. A 128K call takes both B-channels, and there is one
+  Vision; further calls get busy.
+- The parts of H.221 and H.242 that the Vision does not use are left out:
+  unframed mode 0U, data channels, encryption, H.263/H.264 capability
+  messages and the H.230 MBE video messages.
 
 ## Spec provenance
 
-The H.221 code follows ETSI ETS 300 144 and ITU-T H.221 (03/2009). The
-H.242 code has been checked against H.221 (03/2009) Annex A, H.242
-(03/2009) and H.230 (05/2019). The H.261 code has been checked against
-H.261 (03/93) clause 5.4 and RFC 4587, including the BCH test vector in
-5.4.3. The DSS1 call control has been checked against Q.931 (05/1998),
-EN 300 403-1 V1.3.2 and Q.850.
+The H.221 code has been checked against ITU-T H.221 (03/2009), including
+the BAS codes in Table A.1. The H.242 code has been checked against H.221
+(03/2009) Annex A, H.242 (03/2009) and H.230 (05/2019). The H.261 code has
+been checked against H.261 (03/93) and RFC 4587, including the BCH test
+vector in 5.4.3; its macroblock parser finds the same motion vectors as
+libav's decoder. The DSS1 call control has been checked against Q.931
+(05/1998), EN 300 403-1 V1.3.2 and Q.850.
 
-Details that are still open are marked `SPEC-CHECK` in the source. The
-real Vision has settled several of them (bit reversal, HLC, how the second
-channel is dialled, broadcast SETUP); among those left:
+A recorded call from the real Vision settled the mapping of BAS bits onto
+the code polynomial. The Vision does not use CRC-4, so how the gateway
+computes it (over the frame with only the C bits zeroed, H.221 §2.6) rests
+on the text alone.
 
-- The mapping of BAS bits onto the code polynomial (`bas::check_bits`).
-- Whether the A and E bits are zeroed in the CRC-4 computation.
-- After T3 runs out on the initial channel, H.242 §10.1.1 asks for mode 0
-  forcing before reinitialising; the crate only redoes the capability
-  exchange.
-- Not implemented: unframed mode 0U, sending mode 0 forcing, data
-  channels, encryption, H.263/H.264 capability messages and the H.230 MBE
-  video messages.
-- GOBs too large for one RTP packet are split at byte boundaries, while
-  RFC 4587 3.2 requires macroblock boundaries.
+One detail is still marked `SPEC-CHECK` in the source: whether SIP far ends
+other than Asterisk mind RTCP picture requests they did not announce.
 
 ## Development
 
 ```sh
-cargo test --all       # includes four full simulated calls (tests/e2e.rs)
+cargo test --all       # includes seven full simulated calls (tests/e2e.rs)
 cargo clippy --all-targets -- -D warnings
 rig/run-test.sh            # SIP call through Asterisk in Docker; see rig/README.md
 rig/run-gateway-test.sh    # the gateway with a simulated Vision calling Asterisk's echo test

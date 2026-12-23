@@ -27,9 +27,6 @@
 //!   2B (128K) session.
 //! - [`driver`]: a Tokio task running [`dss1::Network`] over a port, with
 //!   a command handle and a notice stream for the call controller.
-//!
-//! Points not yet confirmed against the specifications or the hardware
-//! are marked `SPEC-CHECK` in the source.
 
 pub mod chip;
 pub mod driver;

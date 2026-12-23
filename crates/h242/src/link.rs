@@ -154,6 +154,7 @@ impl Link {
         match ev {
             RxEvent::FrameAligned => io.status.frame_aligned = true,
             RxEvent::FrameAlignmentLost => {
+                io.tx.set_e_bit(false);
                 io.status.frame_aligned = false;
                 io.status.multiframe_aligned = false;
             }
@@ -201,7 +202,9 @@ impl Link {
                     self.events.push_back(Event::Multiframe { ch, info });
                 }
             }
-            RxEvent::BasUncorrectable | RxEvent::Crc { .. } | RxEvent::RemoteCrcError(_) => {}
+            // H.221 2.6.2.1: tell the far end about a CRC error it can count.
+            RxEvent::Crc { ok } => io.tx.set_e_bit(!ok),
+            RxEvent::BasUncorrectable | RxEvent::RemoteCrcError(_) => {}
         }
         if let Some(io) = self.io[ch].as_ref() {
             if io.status != before {

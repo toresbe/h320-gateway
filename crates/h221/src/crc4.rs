@@ -5,8 +5,9 @@
 //! significant. The C-bit positions (SC bits 5-8 of the odd frame) count as
 //! zero. The result is sent in the odd frame of the *next* block.
 //!
-//! SPEC-CHECK: the text does not say whether the A and E bits are zeroed too.
-//! Here only the C bits are.
+//! Only the C bits are zeroed: H.221 (03/2009) 2.6.1.2 and 2.6.1.3 name them
+//! alone, so A and E count. (The Vision 600 cannot confirm it: it does not
+//! use CRC-4 and sends all C bits as 1, see [`CrcUse`].)
 
 use crate::bits::{get_bit, Frame};
 
@@ -29,9 +30,50 @@ pub fn crc4_block(even: &Frame, odd: &Frame) -> u8 {
     reg
 }
 
+/// Whether the far end uses CRC-4 (H.221 2.6). A transmitter that does not
+/// sends C1..C4 as 1111. Checking stops after eight of those in a row, and
+/// starts after two CRCs in a row that contain a 0.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrcUse {
+    in_use: bool,
+    ones: u8,
+    others: u8,
+}
+
+impl CrcUse {
+    /// Takes the next received C1..C4. Returns whether CRC-4 is in use.
+    pub fn update(&mut self, crc: u8) -> bool {
+        if crc == 0b1111 {
+            self.ones = self.ones.saturating_add(1);
+            self.others = 0;
+        } else {
+            self.others = self.others.saturating_add(1);
+            self.ones = 0;
+        }
+        if self.ones >= 8 {
+            self.in_use = false;
+        } else if self.others >= 2 {
+            self.in_use = true;
+        }
+        self.in_use
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc_use_follows_the_far_end() {
+        let mut u = CrcUse::default();
+        assert!(!u.update(0b1111));
+        assert!(!u.update(0b0111));
+        assert!(!u.update(0b1111));
+        assert!(!u.update(0b0111));
+        assert!(u.update(0));
+        assert!((0..7).all(|_| u.update(0b1111)));
+        assert!(!u.update(0b1111));
+    }
 
     #[test]
     fn zero_block_has_zero_crc() {

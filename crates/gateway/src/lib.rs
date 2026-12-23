@@ -7,6 +7,8 @@
 //! - [`audio_bridge`]: H.221 audio modes to and from PCMA or G.722 RTP.
 //! - [`video`]: H.261 BCH framing on the ISDN side, and the
 //!   [`video::VideoPipeline`] seam where a video transcoder fits.
+//! - `transcode` (feature of that name, on by default): such a transcoder,
+//!   to and from H.264 or VP8 with libav.
 //! - [`sim`]: a simulated Vision 600 on a mock ISDN line, for tests
 //!   and demos without hardware.
 //! - [`echo`]: a SIP echo peer like Asterisk's echo test, for tests
@@ -16,7 +18,9 @@ pub mod audio_bridge;
 pub mod config;
 pub mod controller;
 pub mod echo;
+mod resample;
 pub mod sim;
+#[cfg(feature = "transcode")]
 pub mod transcode;
 pub mod video;
 

@@ -16,8 +16,8 @@
 //! hardware delivers bytes in the other order, reverse them with
 //! [`u8::reverse_bits`] before they reach this crate.
 //!
-//! Sources: ETSI ETS 300 144 (the European text of H.221). Facts that could
-//! not yet be checked against the full tables are marked `SPEC-CHECK`.
+//! Sources: ETSI ETS 300 144 (the European text of H.221) and ITU-T H.221
+//! (03/2009).
 
 pub mod bas;
 pub mod bits;

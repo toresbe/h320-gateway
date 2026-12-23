@@ -474,7 +474,12 @@ async fn main() -> ExitCode {
                         }
                     }
                     Event::VideoUpdateRequested { .. } => emit("keyframe"),
-                    Event::Unregistered | Event::RemoteSdp { .. } => {}
+                    // The media goes on as it is: latching follows a far
+                    // end that moves.
+                    Event::ReInvite { call, .. } => ep.answer_reinvite(call, None),
+                    Event::Unregistered
+                    | Event::RemoteSdp { .. }
+                    | Event::ReInviteRefused { .. } => {}
                 }
             }
 

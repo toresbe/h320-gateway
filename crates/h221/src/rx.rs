@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 
 use crate::bas::{self, BasCode, BasDecode, EVEN_ORDER, ODD_ORDER};
 use crate::bits::{sc_bit, Frame, OCTETS_PER_FRAME};
-use crate::crc4::crc4_block;
+use crate::crc4::{crc4_block, CrcUse};
 use crate::fas::{self, MultiframeCollector, MultiframeInfo, MAW};
 
 const FAW_LOSS_COUNT: u8 = 3;
@@ -81,6 +81,7 @@ pub struct Receiver {
     state: State,
     last_even: Option<(Frame, u32)>,
     expected_crc: Option<u8>,
+    crc_use: CrcUse,
     remote_a: Option<bool>,
     remote_e: Option<bool>,
     // Multiframe tracking.
@@ -109,6 +110,7 @@ impl Receiver {
             state: State::Searching,
             last_even: None,
             expected_crc: None,
+            crc_use: CrcUse::default(),
             remote_a: None,
             remote_e: None,
             mf_history: VecDeque::with_capacity(17),
@@ -197,6 +199,7 @@ impl Receiver {
         self.state = State::Searching;
         self.last_even = None;
         self.expected_crc = None;
+        self.crc_use = CrcUse::default();
         self.flush_pending(None);
         self.lose_multiframe_alignment();
         self.mf_history.clear();
@@ -252,7 +255,8 @@ impl Receiver {
             self.remote_e = Some(odd.e);
             self.events.push_back(RxEvent::RemoteCrcError(odd.e));
         }
-        if let Some(expected) = self.expected_crc {
+        let crc_in_use = self.crc_use.update(odd.crc);
+        if let (true, Some(expected)) = (crc_in_use, self.expected_crc) {
             self.events.push_back(RxEvent::Crc {
                 ok: expected == odd.crc,
             });

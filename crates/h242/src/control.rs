@@ -29,15 +29,18 @@
 //! - H.230 control and indication: sent with [`Control::send_ci`], reported
 //!   as [`Event::ControlIndication`].
 //! - Timers T1 (capability exchange, 10 s), Ta (additional channel, 10 s)
-//!   and T3 (loss of alignment, 1 s). When T3 runs out it redoes the
-//!   capability exchange (initial channel) or drops the channel
-//!   (additional channel).
+//!   and T3 (loss of alignment, 1 s). When T3 runs out it forces mode 0 and
+//!   then starts over (initial channel) or drops the channel (additional
+//!   channel).
+//! - Mode 0 forcing (§9.3), as recovery after T3 (§10.1.1): it switches to
+//!   mode 0F, sends a capability set with nothing but A-law on one channel,
+//!   and once the far end is in mode 0F too, redoes the capability exchange
+//!   with its real set. Additional channels stay connected, idle (§9.3.2 b).
 //! - Mode 0 forcing by the far end needs no special code: its reduced
 //!   capability set makes [`select_mode`] pick framed G.711 on one channel.
 //!
 //! Not implemented: unframed mode 0U (outcome A-II only reports a fault),
-//! sending mode 0 forcing, data channels (LSD/HSD/MLP), encryption, H.263
-//! and BONDING.
+//! data channels (LSD/HSD/MLP), encryption, H.263 and BONDING.
 
 use std::collections::VecDeque;
 
@@ -46,7 +49,7 @@ use h221::BasCode;
 use crate::caps::CapabilitySet;
 use crate::codes::{self, CAP_MARK};
 use crate::h230::ControlIndication;
-use crate::mode::{select_mode_following, AudioMode, Mode, Preferences};
+use crate::mode::{select_mode_following, AudioMode, Mode, Preferences, VideoMode};
 use crate::parse::{BasItem, BasParser};
 
 /// Capability exchange timer (H.242 §8.1, at least 10 s).
@@ -255,6 +258,7 @@ pub struct Control {
     remote_audio_seen: bool,
     /// The far end's audio mode and since when (ms), for following it.
     rx_audio: (AudioMode, u64),
+    forcing: Option<Forcing>,
     exchange_done: bool,
     exchange_done_at: u64,
     t1: Option<u32>,
@@ -267,6 +271,15 @@ pub struct Control {
     /// that ends it.
     awaiting_remote_command: bool,
     events: VecDeque<Event>,
+}
+
+/// Progress of mode 0 forcing (§9.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forcing {
+    /// The reduced capability set is going out.
+    Exchange,
+    /// It has; the far end is not in mode 0F yet.
+    AwaitMode0,
 }
 
 fn expire(timer: &mut Option<u32>, ms: u32) -> bool {
@@ -302,6 +315,7 @@ impl Control {
             remote_audio_seen: false,
             remote_channels_limit: None,
             rx_audio: (AudioMode::G711A, 0),
+            forcing: None,
             exchange_done: false,
             exchange_done_at: 0,
             t1: None,
@@ -361,6 +375,10 @@ impl Control {
         if self.exchange_done {
             self.maybe_request_channels();
         }
+        if self.forcing == Some(Forcing::AwaitMode0) && self.remote_in_mode_0() {
+            self.forcing = None;
+            self.start_exchange();
+        }
         if expire(&mut self.init, ms) {
             self.start_exchange();
         }
@@ -377,10 +395,8 @@ impl Control {
                 self.events
                     .push_back(Event::Fault(Fault::AlignmentLost(ch)));
                 if ch == 0 {
-                    // H.242 §10.1.1 asks for mode 0 forcing and then a
-                    // new initialisation. TODO: mode 0 forcing; for now
-                    // only the capability exchange is redone.
-                    self.start_exchange();
+                    // §10.1.1: mode 0 forcing, then a new initialisation.
+                    self.force_mode_0();
                 } else {
                     // R2: drop the faulty connection.
                     self.drop_channel(ch);
@@ -501,8 +517,14 @@ impl Control {
     /// Changes what we can receive and announces it with a new set.
     pub fn set_capabilities(&mut self, caps: CapabilitySet) {
         self.cfg.caps = caps;
-        if self.chans[0].tx.cap.is_none() {
-            self.start_cap_tx();
+        match &mut self.chans[0].tx.cap {
+            None => self.start_cap_tx(),
+            Some(cap) => {
+                // Sets already sent announced the old capabilities: do not
+                // let them end the exchange.
+                cap.qualifying = 0;
+                cap.set_qualifies = false;
+            }
         }
     }
 
@@ -550,6 +572,10 @@ impl Control {
 
     fn cap_codes(&self) -> Vec<BasCode> {
         let mut v = vec![CAP_MARK];
+        if self.forcing.is_some() {
+            v.extend(self.reduced_caps().to_codes());
+            return v;
+        }
         let mbe_ok = self.remote_caps.as_ref().is_some_and(|c| c.mbe_cap);
         if mbe_ok {
             v.extend(self.cfg.caps.to_codes());
@@ -580,7 +606,46 @@ impl Control {
         self.start_cap_tx();
     }
 
+    /// Forces both ends back to mode 0F (§9.3), then starts over.
+    fn force_mode_0(&mut self) {
+        self.forcing = Some(Forcing::Exchange);
+        // Sequence B first, ahead of the capability set. The far end's A
+        // bit does not hold it up: we may have lost the far end's framing
+        // while it still has ours.
+        let mode = Mode::INITIAL;
+        let tx = &mut self.chans[0].tx;
+        tx.group.extend(mode.commands_from(&self.target));
+        tx.queue.clear();
+        tx.idle = mode.commands();
+        tx.idle_pos = 0;
+        self.target = mode;
+        self.target_since = self.now;
+        self.held = None;
+        self.start_exchange();
+    }
+
+    /// The capability set that forces mode 0 (§9.3.1): A-law, 1B.
+    fn reduced_caps(&self) -> CapabilitySet {
+        CapabilitySet {
+            audio: crate::caps::AudioCaps {
+                alaw: true,
+                ..Default::default()
+            },
+            ..CapabilitySet::default()
+        }
+    }
+
+    fn remote_in_mode_0(&self) -> bool {
+        self.chans[0].status.aligned()
+            && matches!(self.rx_mode.audio, AudioMode::G711A | AudioMode::G711U)
+            && self.rx_mode.video == VideoMode::Off
+            && self.rx_mode.channels == 1
+    }
+
     fn select_now(&self) -> Mode {
+        if self.forcing.is_some() {
+            return Mode::INITIAL;
+        }
         let remote = self.remote_caps.clone().unwrap_or_default();
         select_mode_following(
             &self.cfg.caps,
@@ -662,6 +727,11 @@ impl Control {
         self.target_since = self.now;
         self.target = mode;
         self.held = None;
+        if self.forcing.is_some() {
+            // T1 keeps running, in case the far end never gets there.
+            self.forcing = Some(Forcing::AwaitMode0);
+            return;
+        }
         self.t1 = None;
         self.t1_restarts = 0;
         if !self.exchange_done {
@@ -753,6 +823,13 @@ impl Control {
         }
         if !self.chans[0].status.frame_aligned {
             self.events.push_back(Event::Fault(Fault::NoFraming));
+        }
+        if self.forcing == Some(Forcing::AwaitMode0) {
+            // The far end took no notice. A fresh exchange is all that is
+            // left to try.
+            self.forcing = None;
+            self.start_exchange();
+            return;
         }
         self.t1_restarts += 1;
         if self.t1_restarts > MAX_T1_RESTARTS {
